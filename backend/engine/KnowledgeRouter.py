@@ -1,3 +1,4 @@
+# engine/KnowledgeRouter.py
 from __future__ import annotations
 
 import json
@@ -7,7 +8,6 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
-
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,7 @@ class KnowledgeDomain:
     knowledge_types: list[str] = field(default_factory=list)
     negative_keywords: list[str] = field(default_factory=list)
     priority: float = 0.0
+    elevator: dict[str, Any] | None = None
 
 
 @dataclass
@@ -46,6 +47,7 @@ class RouteResult:
     matched_domains: list[str]
     scores: dict[str, float] = field(default_factory=dict)
     score_details: dict[str, dict[str, float]] = field(default_factory=dict)
+    elevator: dict[str, Any] | None = None
 
     def __iter__(self):
         return iter(self.file_paths)
@@ -53,7 +55,6 @@ class RouteResult:
     @property
     def matched_files(self) -> list[str]:
         """既存ChatOrchestratorとの互換名。"""
-
         return self.file_paths
 
 
@@ -61,18 +62,17 @@ class KnowledgeRouter:
     """
     ユーザー入力とIntent signalsから、関連Knowledgeを決定的に選択する。
 
-    責務は「候補ファイルの選択」だけ。JSON本文のロード、プロンプト生成、
-    Intent再解析、LLM実行は行わない。
+    責務は「候補ファイルの選択」と「エレベーター設定の抽出」だけ。
+    JSON本文のロード、プロンプト生成、Intent再解析、LLM実行は行わない。
 
-    対応する主なJSON形式:
-      - トップレベル: keywords / intent(s) / tags / message_examples
-      - retrieval: keywords / intent(s) / tags / actions / targets ...
-      - search_metadata: keywords / intents / tags / message_examples
-      - domain: "react" または {"primary": "...", "secondary": [...]}
-      - project_type / features / technologies
+    対応形式:
+    - 単一 / リスト形式の .json（elevator ブロック対応）
+    - フロントマター付き .md / .mdx
+    - .meta.json サイドカー付きファイル (.cs, .md, .py, .tsx, .ts, .yml, .yaml, .txt)
     """
 
     INDEX_FILES = {"index.json", "registry.json"}
+    SUPPORTED_SIDE_EXTS = {".cs", ".md", ".mdx", ".py", ".tsx", ".ts", ".yml", ".yaml", ".txt"}
 
     # これだけで選択が決まると誤判定しやすい語。完全に無視せず低く採点する。
     GENERIC_TERMS = {
@@ -175,39 +175,49 @@ class KnowledgeRouter:
         matched_domains: list[str] = []
         seen_names: set[str] = set()
 
+        # KnowledgeManager.resolve() が file_path をキーにスコアを引けるよう、
+        # パス単位の最大スコアを保持する。
+        path_scores: dict[str, float] = {}
+        ranked_details: dict[str, dict[str, float]] = {}
+
         for domain in selected:
+            domain_score = all_scores[domain.domain_id]
+            ranked_details[domain.domain_id] = all_details[domain.domain_id]
+
             for file_path in domain.file_paths:
-                if file_path in seen_paths:
-                    continue
-                if self.top_k is not None and len(file_paths) >= self.top_k:
-                    break
-                seen_paths.add(file_path)
-                file_paths.append(file_path)
+                if file_path not in seen_paths:
+                    if self.top_k is not None and len(file_paths) >= self.top_k:
+                        break
+                    seen_paths.add(file_path)
+                    file_paths.append(file_path)
+
+                # 同一ファイルに複数エントリ（リストJSON等）がある場合は最高点を採用
+                prev_score = path_scores.get(file_path, -1.0)
+                if domain_score > prev_score:
+                    path_scores[file_path] = domain_score
 
             if domain.name not in seen_names:
                 seen_names.add(domain.name)
                 matched_domains.append(domain.name)
 
-        ranked_scores = {
-            domain.domain_id: all_scores[domain.domain_id] for domain in selected
-        }
-        ranked_details = {
-            domain.domain_id: all_details[domain.domain_id] for domain in selected
-        }
+        # スコア上位の中で最初に elevator 設定を持つドメインの設定を採用
+        top_elevator = next((d.elevator for d in selected if d.elevator), None)
 
         logger.info(
-            "🎯 [KnowledgeRouter] message=%r matched=%s paths=%s scores=%s",
+            "🎯 [KnowledgeRouter] message=%r matched=%s paths=%s scores=%s elevator=%s",
             message,
             matched_domains,
             file_paths,
-            ranked_scores,
+            path_scores,
+            top_elevator.get("topic") if isinstance(top_elevator, dict) else None,
         )
 
         return RouteResult(
             file_paths=file_paths,
             matched_domains=matched_domains,
-            scores=ranked_scores,
+            scores=path_scores,
             score_details=ranked_details,
+            elevator=top_elevator,
         )
 
     async def route_async(
@@ -244,18 +254,30 @@ class KnowledgeRouter:
         for file_path in sorted(self.knowledge_dir.rglob("*")):
             if not file_path.is_file():
                 continue
-            if file_path.name.casefold() in self.INDEX_FILES:
+
+            lower_name = file_path.name.casefold()
+            # index / registry / 隠しファイル / .meta.json 単体はスキップ
+            if (
+                lower_name in self.INDEX_FILES
+                or lower_name.startswith(".")
+                or lower_name.endswith(".meta.json")
+            ):
                 continue
 
             suffix = file_path.suffix.casefold()
-            if suffix not in {".json", ".md", ".mdx"}:
-                continue
+            meta_sidecar = file_path.with_name(file_path.name + ".meta.json")
 
             before_count = len(self.domains)
+
             if suffix == ".json":
                 self._parse_json_file(file_path)
-            else:
+            elif suffix in self.SUPPORTED_SIDE_EXTS and meta_sidecar.is_file():
+                # サイドカー(.meta.json)からメタデータを読み、対象パスは本体ファイルにする
+                self._parse_sidecar_file(file_path, meta_sidecar)
+            elif suffix in {".md", ".mdx"}:
                 self._parse_markdown_frontmatter(file_path)
+            else:
+                continue
 
             if len(self.domains) > before_count:
                 loaded_files += 1
@@ -275,18 +297,10 @@ class KnowledgeRouter:
             with file_path.open("r", encoding="utf-8-sig") as file:
                 data = json.load(file)
         except json.JSONDecodeError as error:
-            logger.warning(
-                "❌ [KnowledgeRouter] JSON破損: %s / %s",
-                file_path,
-                error,
-            )
+            logger.warning("❌ [KnowledgeRouter] JSON破損: %s / %s", file_path, error)
             return
         except (OSError, UnicodeError) as error:
-            logger.warning(
-                "⚠️ [KnowledgeRouter] JSON読み込みエラー: %s / %s",
-                file_path,
-                error,
-            )
+            logger.warning("⚠️ [KnowledgeRouter] JSON読み込みエラー: %s / %s", file_path, error)
             return
 
         if isinstance(data, dict):
@@ -301,6 +315,29 @@ class KnowledgeRouter:
             domain = self._build_json_domain(entry, file_path, index, len(entries))
             if domain is not None:
                 self.domains.append(domain)
+
+    def _parse_sidecar_file(self, target_file: Path, meta_sidecar: Path) -> None:
+        """
+        Unity .cs や企画書 .md 等に紐づく .meta.json サイドカーを読み込み、
+        本体ファイル (target_file) のパスでドメインを登録する。
+        """
+        try:
+            with meta_sidecar.open("r", encoding="utf-8-sig") as file:
+                data = json.load(file)
+        except json.JSONDecodeError as error:
+            logger.warning("❌ [KnowledgeRouter] サイドカーJSON破損: %s / %s", meta_sidecar, error)
+            return
+        except (OSError, UnicodeError) as error:
+            logger.warning("⚠️ [KnowledgeRouter] サイドカー読み込みエラー: %s / %s", meta_sidecar, error)
+            return
+
+        if not isinstance(data, dict):
+            logger.debug("⏭ [KnowledgeRouter] サイドカーがdictではない: %s", meta_sidecar)
+            return
+
+        domain = self._build_json_domain(data, target_file, 0, 1)
+        if domain is not None:
+            self.domains.append(domain)
 
     def _build_json_domain(
         self,
@@ -410,8 +447,6 @@ class KnowledgeRouter:
             self._ensure_list(search_metadata.get("negative_keywords")),
         )
 
-        # name/category/domainはkeywordsへ混ぜず、別の重みで採点する。
-        # これにより、同じ語が複数欄にあるだけで点数が水増しされない。
         searchable_text = " ".join(
             self._merge_unique(
                 [name, category, description],
@@ -439,6 +474,10 @@ class KnowledgeRouter:
         priority = min(10.0, max(0.0, self._safe_float(raw_priority, 0.0)))
         domain_id = rel_path if entry_count == 1 else f"{rel_path}#{entry_index}"
 
+        # エレベーター設定（任意）の抽出
+        raw_elevator = data.get("elevator") or retrieval.get("elevator")
+        elevator = raw_elevator if isinstance(raw_elevator, dict) else None
+
         return KnowledgeDomain(
             name=name,
             description=description,
@@ -460,6 +499,7 @@ class KnowledgeRouter:
             knowledge_types=knowledge_types,
             negative_keywords=negative_keywords,
             priority=priority,
+            elevator=elevator,
         )
 
     # ------------------------------------------------------------------
@@ -482,7 +522,6 @@ class KnowledgeRouter:
             return
 
         metadata = self._parse_simple_frontmatter(match.group(1))
-        # JSONと同じ変換器を使い、採点ルールの差をなくす。
         domain = self._build_json_domain(metadata, file_path, 0, 1)
         if domain is not None:
             self.domains.append(domain)
@@ -533,8 +572,6 @@ class KnowledgeRouter:
         if normalized_name and self._term_matches(normalized_message, normalized_name):
             details["name"] = 2.5 * self._specificity(normalized_name) * domain.weight
         elif normalized_name:
-            # 「業績低下株の投資判断」というタイトルに対し、
-            # 「業績低下株を買いたい」のような部分的な題名一致を救済する。
             overlap_length = self._longest_common_substring_length(
                 normalized_message,
                 normalized_name,
@@ -694,7 +731,6 @@ class KnowledgeRouter:
             result: list[str] = []
             for item in value:
                 if isinstance(item, dict):
-                    # signalの要素が {"name": "react"} 形式でも扱う。
                     item = item.get("name") or item.get("id") or item.get("value")
                 text = str(item).strip() if item is not None else ""
                 if text:
@@ -772,14 +808,25 @@ class KnowledgeRouter:
 
     @staticmethod
     def _tokens(text: str) -> set[str]:
-        return {
-            token
-            for token in re.findall(
-                r"[a-z0-9_+#.\-]+|[一-龯々ぁ-んァ-ヶー]{2,}",
-                text,
-            )
-            if len(token) >= 2
-        }
+        """
+        英数字は単語単位、日本語の連続部分は2文字N-gram（バイグラム）で分割し、
+        分かち書きのない日本語例文同士でも部分一致を拾えるようにする。
+        """
+        tokens: set[str] = set()
+
+        # 英数字トークン
+        for word in re.findall(r"[a-z0-9_+#.\-]{2,}", text):
+            tokens.add(word)
+
+        # 日本語（漢字・ひらがな・カタカナ）の2文字バイグラム
+        for jp_chunk in re.findall(r"[一-龯々ぁ-んァ-ヶー]{2,}", text):
+            if len(jp_chunk) == 2:
+                tokens.add(jp_chunk)
+            else:
+                for i in range(len(jp_chunk) - 1):
+                    tokens.add(jp_chunk[i : i + 2])
+
+        return tokens
 
     def _intersection_count(
         self,
@@ -797,11 +844,9 @@ class KnowledgeRouter:
     @staticmethod
     def _longest_common_substring_length(left: str, right: str) -> int:
         """短いタイトル用。連続して共通する文字列の最大長を返す。"""
-
         if not left or not right:
             return 0
 
-        # タイトルは短いが、入力が極端に長い場合にも計算量を抑える。
         left = left[:1000]
         right = right[:200]
         previous = [0] * (len(right) + 1)
@@ -822,7 +867,6 @@ class KnowledgeRouter:
 
     def _parse_simple_frontmatter(self, text: str) -> dict[str, Any]:
         """依存ライブラリ不要の最小frontmatter parser。"""
-
         metadata: dict[str, Any] = {}
         lines = text.splitlines()
         index = 0
@@ -887,9 +931,16 @@ if __name__ == "__main__":
         top_k=args.top_k,
     )
     result = router.route(args.message)
-    print(json.dumps({
-        "file_paths": result.file_paths,
-        "matched_domains": result.matched_domains,
-        "scores": result.scores,
-        "score_details": result.score_details,
-    }, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                "file_paths": result.file_paths,
+                "matched_domains": result.matched_domains,
+                "scores": result.scores,
+                "score_details": result.score_details,
+                "elevator": result.elevator,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
