@@ -1,253 +1,618 @@
-# To\plugins\project_builder\Deploymenthandler.py
-import os
-import re
-import json
-import logging
-import traceback
-import hashlib
-import shutil
-from datetime import datetime
-from typing import Any, Optional, Tuple, List, Dict
+# api/services/handlers/DeploymentHandler.py
+from __future__ import annotations
 
-# ※ご自身の環境に合わせてインポートパスは調整してください
-from .base_handler import BaseHandler
+import asyncio
+import inspect
+import logging
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from api.services.handlers.base_handler import BaseHandler
+from api.services.ProjectStructureService import ProjectStructureService
 from api.services.inspectors.IntentInSpector import IntentInspector
 
-# ログの設定
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+from engine.KnowledgeRouter import KnowledgeRouter
+from engine.KnowledgeSearchEngine import KnowledgeSearchEngine
+from engine.orchestrator.knowledge_orchestra import KnowledgeOrchestra
+
+try:
+    from api.services.llm.LocalLLMEngine import LocalLLMEngine
+except ImportError:
+    from project_generation.llm.LocalLLMEngine import LocalLLMEngine  # type: ignore
+
+try:
+    from api.services.llm.ChatPromptBuilder import PromptBuilder as LLMPlanningPromptBuilder
+except ImportError:
+    try:
+        from project_generation.llm.ChatPromptBuilder import PromptBuilder as LLMPlanningPromptBuilder  # type: ignore
+    except ImportError:
+        LLMPlanningPromptBuilder = None  # type: ignore
+
+from project_generation.RequirementAnalyzer import RequirementAnalyzer
+from project_generation.ProjectPlanner import ProjectPlanner
+from project_generation.FileGenerator import FileGenerator
+from project_generation.ProjectBuildService import ProjectBuildService
+
+
 logger = logging.getLogger(__name__)
 
-DEPLOYMENT_COMMANDS = {"/deploy", "/deployment", "/project"}
+
+DEPLOYMENT_COMMANDS = {
+    "/deploy",
+    "/deployment",
+    "/project",
+    "/skeleton",
+    "/build",
+    "/app",
+}
+
+_KNOWLEDGE_ONLY_MODES = {"deployment", "hosting"}
+_GENERATION_MODES = {"project_generation", "app_generation", "build_project"}
+
+_GENERATION_KEYWORDS = (
+    "アプリを作",
+    "アプリを創",
+    "アプリ開発",
+    "アプリ生成",
+    "システムを作",
+    "ツールを作",
+    "webアプリ",
+    "プロジェクト生成",
+    "プロジェクトを作",
+    "サイトを作",
+    "画面を作",
+)
+
 
 class DeploymentHandler(BaseHandler):
-    def __init__(self, base_dir=".", backup_existing=True):
-        # Inspectorから受け取ったメタデータ
-        self.detected_surface: Optional[str] = None
-        self.detected_theme: Optional[str] = None
-        
-        # ファイル書き込み用の設定
-        self.base_dir = os.path.abspath(base_dir)
-        self.backup_existing = backup_existing
+    """
+    DeploymentHandler（アプリ生成・プロジェクト骨格・デプロイ知識の統合ハンドラー）
 
-    # 
-    # 1. ユーティリティ & ルーティング処理
-    # 
-    def _get_text(self, message: Any) -> str:
-        """安全にテキストを抽出するヘルパー"""
-        if isinstance(message, str):
-            return message
-        for attr in ["text", "content", "body", "message"]:
-            if hasattr(message, attr):
-                val = getattr(message, attr)
-                if isinstance(val, str):
-                    return val
-        return str(message)
+    役割
+    ------------------------------------------------------------
+    1. ChatOrchestrator から渡される request（intent_analysis, current_signals,
+       loaded_knowledge）または単体メッセージを受け取る。
+    2. 要求の種類に応じて以下の3パイプラインへ安全に振り分ける:
+       - project_structure : ツリー図からのディレクトリ・空ファイル一括生成
+       - project_generation: RequirementAnalyzer + Knowledge + LLM による
+                             フルアプリ生成（BuildPlan → 生成 → 検証 → 修復 → ZIP）
+       - deployment/hosting: KnowledgeRouter → KnowledgeSearchEngine →
+                             KnowledgeOrchestra によるデプロイ支援
+    """
+
+    def __init__(
+        self,
+        knowledge_dirs: Sequence[str | Path],
+        manager_base_dir: str | Path = ".",
+        manager_target_dirs: Optional[Sequence[str]] = None,
+        threshold: int = 1,
+        top_k: int | None = 8,
+        cache_enabled: bool = True,
+        llm_engine: Optional[Any] = None,
+        output_root: str | Path = "generated_projects",
+        zip_output_root: str | Path = "generated_zips",
+        enable_debug: bool = True,
+    ) -> None:
+        super().__init__()
+
+        self.knowledge_dirs: list[str] = [
+            str(Path(path).resolve()) for path in knowledge_dirs
+        ]
+        if not self.knowledge_dirs:
+            raise ValueError("knowledge_dirs is empty")
+
+        self.manager_base_dir = Path(manager_base_dir).resolve()
+        self.manager_target_dirs: list[str] = (
+            list(manager_target_dirs) if manager_target_dirs is not None else []
+        )
+        self.enable_debug = bool(enable_debug)
+
+        # ----------------------------------------------------
+        # 1. Knowledge & Structure Services
+        # ----------------------------------------------------
+        self.router = KnowledgeRouter(
+            knowledge_dir=self.knowledge_dirs[0],
+            threshold=threshold,
+            top_k=top_k,
+        )
+        self.search_engine = KnowledgeSearchEngine(
+            knowledge_dirs=self.knowledge_dirs,
+            cache_enabled=cache_enabled,
+            manager_base_dir=str(self.manager_base_dir),
+            manager_target_dirs=self.manager_target_dirs,
+            default_limit=5,
+        )
+        self.knowledge_orchestra = KnowledgeOrchestra(
+            base_dir=str(self.manager_base_dir)
+        )
+        self.project_structure_service = ProjectStructureService()
+
+        # ----------------------------------------------------
+        # 2. LLM & App Generation Pipeline
+        # ----------------------------------------------------
+        self.llm_engine = llm_engine if llm_engine is not None else self._init_default_llm()
+        self.planning_prompt_builder = (
+            LLMPlanningPromptBuilder() if LLMPlanningPromptBuilder is not None else None
+        )
+        self.requirement_analyzer = RequirementAnalyzer()
+
+        self.project_planner = ProjectPlanner(
+            llm_engine=self.llm_engine,
+            prompt_builder=self.planning_prompt_builder,
+            enable_debug=self.enable_debug,
+        )
+        self.file_generator = FileGenerator(
+            llm_engine=self.llm_engine,
+            enable_debug=self.enable_debug,
+            # package.json / vite.config 等の壊れやすい設定ファイルは固定しつつ、
+            # 各機能コンポーネント・ロジックは LLM に自由生成させる
+            prefer_deterministic_templates=True,
+        )
+        self.build_service = ProjectBuildService(
+            llm_engine=self.llm_engine,
+            output_root=str(Path(output_root).resolve()),
+            zip_output_root=str(Path(zip_output_root).resolve()),
+            enable_repair=True,
+            max_repair_iterations=3,
+            enable_debug=self.enable_debug,
+            project_planner=self.project_planner,
+            file_generator=self.file_generator,
+        )
+
+        self.last_intent: Dict[str, Any] = {}
+
+    def _init_default_llm(self) -> Optional[Any]:
+        """共有LLMが渡されなかった場合のみ、project_root基準でLocalLLMEngineを初期化する。"""
+        try:
+            candidate_models = [
+                self.manager_base_dir / "models" / "chat.gguf",
+                self.manager_base_dir / "backend" / "models" / "chat.gguf",
+                Path("models/chat.gguf").resolve(),
+            ]
+            model_path = next(
+                (str(p) for p in candidate_models if p.is_file()),
+                "models/chat.gguf",
+            )
+            from api.services.llm.LLMConfig import LLMConfig
+
+            cfg = LLMConfig(model_path=model_path)
+            return LocalLLMEngine(config=cfg)
+        except Exception as exc:
+            logger.warning("LocalLLMEngine のデフォルト初期化に失敗しました: %s", exc)
+            return None
+
+    # ========================================================
+    # Request / Message Extraction Utilities
+    # ========================================================
+
+    def _get_text(self, message_or_request: Any) -> str:
+        """ChatRequest / dict / str からユーザー入力テキストを安全に取り出す。"""
+        if isinstance(message_or_request, str):
+            return message_or_request
+
+        if isinstance(message_or_request, Mapping):
+            return str(
+                message_or_request.get(
+                    "message",
+                    message_or_request.get(
+                        "text",
+                        message_or_request.get("content", ""),
+                    ),
+                )
+            )
+
+        for attr in ("message", "text", "content", "body"):
+            if hasattr(message_or_request, attr):
+                val = getattr(message_or_request, attr)
+                if val is not None:
+                    return str(val)
+
+        return str(message_or_request or "")
+
+    def _get_intent(self, message_or_request: Any, text: str) -> Dict[str, Any]:
+        """ChatOrchestrator がすでに解析済みの intent_analysis があれば再利用し、なければ解析する。"""
+        existing = None
+        if isinstance(message_or_request, Mapping):
+            existing = message_or_request.get("intent_analysis")
+        else:
+            existing = getattr(message_or_request, "intent_analysis", None)
+
+        if isinstance(existing, dict) and existing:
+            self.last_intent = existing
+            return existing
+
+        try:
+            result = IntentInspector(text).inspect()
+            if isinstance(result, dict):
+                self.last_intent = result
+                return result
+        except Exception as exc:
+            logger.warning("IntentInspector failed: %s", exc)
+
+        return {}
+
+    def _get_loaded_knowledge(self, message_or_request: Any) -> List[Dict[str, Any]]:
+        """ChatOrchestrator が添付した loaded_knowledge からシステムメタ以外の知識を抽出する。"""
+        raw = None
+        if isinstance(message_or_request, Mapping):
+            raw = message_or_request.get("loaded_knowledge")
+        else:
+            raw = getattr(message_or_request, "loaded_knowledge", None)
+
+        if not isinstance(raw, list):
+            return []
+
+        usable: List[Dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, Mapping):
+                continue
+            item_id = str(item.get("id") or "")
+            if item_id.startswith("system/"):
+                continue
+            usable.append(dict(item))
+        return usable
+
+    def _get_signals(self, message_or_request: Any) -> Dict[str, Any]:
+        if isinstance(message_or_request, Mapping):
+            sig = message_or_request.get("current_signals")
+        else:
+            sig = getattr(message_or_request, "current_signals", None)
+        return dict(sig) if isinstance(sig, Mapping) else {}
+
+    # ========================================================
+    # Intent Classification Helpers
+    # ========================================================
+
+    def _is_project_structure(self, text: str, intent: Dict[str, Any]) -> bool:
+        if intent.get("mode") == "project_structure":
+            return True
+        return self.project_structure_service.looks_like_tree_structure(text)
+
+    def _is_project_generation(self, text: str, intent: Dict[str, Any]) -> bool:
+        mode = str(intent.get("mode") or "").lower()
+        intent_name = str(intent.get("intent") or "").lower()
+
+        if mode in _GENERATION_MODES or intent_name in _GENERATION_MODES:
+            return True
+
+        lower = text.lower().strip()
+        if any(cmd in lower for cmd in ("/build", "/app")):
+            return True
+
+        return any(kw in lower for kw in _GENERATION_KEYWORDS)
+
+    # ========================================================
+    # BaseHandler Interface (estimate_size / can_handle / calculate_score)
+    # ========================================================
 
     def estimate_size(self, message: Any) -> int:
-        msg_str = self._get_text(message)
-        if "projectのみ" in msg_str:
-            return 3000
-        return 15000
+        text = self._get_text(message)
+        base_size = 3500
+        if len(text) > 1000:
+            base_size += 3000
+        if len(text) > 5000:
+            base_size += 5000
+        return base_size
 
     async def can_handle(self, message: Any) -> bool:
-        msg_str = self._get_text(message).lower()
-        if any(msg_str.startswith(cmd) for cmd in DEPLOYMENT_COMMANDS):
+        text = self._get_text(message)
+        lower = text.lower().strip()
+
+        if any(command in lower for command in DEPLOYMENT_COMMANDS):
             return True
-        keywords = ["deploy", "deployment", "project", "builder", "handler", "analyzer", "フォルダ構成", "root/"]
-        return any(k in msg_str for k in keywords)
 
-    async def calculate_score(self, message: Any, signals=None) -> int:
-        msg_str = self._get_text(message)
-        msg_lower = msg_str.strip().lower()
+        intent = self._get_intent(message, text)
 
-        if any(msg_lower.startswith(cmd) for cmd in DEPLOYMENT_COMMANDS):
-            print("🎯 [DeploymentHandler] デプロイコマンドを検知: 100点を返却します", flush=True)
+        if self._is_project_structure(text, intent):
+            return True
+
+        if self._is_project_generation(text, intent):
+            return True
+
+        if intent.get("forced_handler") in {"DeploymentHandler", "ProjectBuilderHandler"}:
+            return True
+
+        if intent.get("mode") in (_KNOWLEDGE_ONLY_MODES | _GENERATION_MODES):
+            return True
+
+        if intent.get("deployment_surface") or intent.get("deployment_theme"):
+            return True
+
+        metrics = intent.get("deployment_metrics")
+        if isinstance(metrics, dict) and metrics:
+            return True
+
+        return False
+
+    async def calculate_score(
+        self, message: Any, signals: Optional[dict] = None
+    ) -> int:
+        text = self._get_text(message)
+        lower = text.lower().strip()
+        intent = self._get_intent(message, text)
+
+        # 1. ツリー構造からの空箱生成
+        if intent.get("mode") == "project_structure":
+            return 100
+        if self.project_structure_service.looks_like_tree_structure(text):
+            return 98
+
+        # 2. forced_handler 判定
+        forced_handler = intent.get("forced_handler")
+        if forced_handler and forced_handler not in {"DeploymentHandler", "ProjectBuilderHandler"}:
+            return 0
+        if forced_handler in {"DeploymentHandler", "ProjectBuilderHandler"}:
             return 100
 
-        force_keywords = ["フォルダ構成", "フォルダー構成", "ディレクトリ構造", "ts_layer", "set.py", "空箱で構成", "root/", "├──", "└──"]
-        if any(k in msg_lower for k in force_keywords):
-            # 🔥 修正ポイント: 95点ではなく、絶対に他が勝てない 200点 を返すようにしました
-            print("🎯 [DeploymentHandler] 強制キーワード(ツリー構造)を検知: 絶対優先の 200点 を返却します", flush=True)
-            return 200
+        # 3. アプリ自動生成リクエスト
+        if self._is_project_generation(text, intent):
+            return 96
 
-        inspector = IntentInspector(msg_str)
-        analysis = inspector.inspect()
+        # 4. 明示コマンド
+        if any(command in lower for command in DEPLOYMENT_COMMANDS):
+            return 100
 
-        if analysis["mode"] == "deployment":
-            self.detected_surface = analysis.get("deployment_surface")
-            self.detected_theme = analysis.get("deployment_theme")
-            return analysis["score"]
+        # 5. デプロイ・ホスティング知識検索
+        if intent.get("mode") in _KNOWLEDGE_ONLY_MODES:
+            score = intent.get("score", 90)
+            try:
+                return min(max(int(score), 80), 100)
+            except Exception:
+                return 90
+
+        if intent.get("deployment_surface"):
+            return 85
+        if intent.get("deployment_theme"):
+            return 80
 
         return 0
 
-    # 
-    # 2. ファイル書き込みエンジン
-    # 
-    def _safe_join_path(self, relative_path: str) -> str:
-        """ディレクトリトラバーサルを防ぐ安全なパス結合"""
-        normalized_rel_path = relative_path.replace("\\", "/").strip("/")
-        target_path = os.path.abspath(os.path.join(self.base_dir, normalized_rel_path))
-        if not target_path.startswith(self.base_dir):
-            raise ValueError(f"不正なファイルパス: {relative_path}")
-        return target_path
+    # ========================================================
+    # Route A: App Generation Pipeline (LLM + Knowledge + Validation)
+    # ========================================================
 
-    def write_file(self, relative_path: str, content: str) -> bool:
-        """単一ファイルの書き出し（差分チェック・バックアップ対応）"""
-        try:
-            target_path = self._safe_join_path(relative_path)
-            parent_dir = os.path.dirname(target_path)
-            
-            if not os.path.exists(parent_dir):
-                os.makedirs(parent_dir, exist_ok=True)
+    def _build_project_context(
+        self,
+        text: str,
+        intent: Dict[str, Any],
+        loaded_knowledge: List[Dict[str, Any]],
+        signals: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """毎回新鮮な要件コンテキストを構築し、Knowledgeと意図を注入する。"""
+        # 前回のアプリ生成の残骸が混ざらないよう、新規の context から解析する
+        context = self.requirement_analyzer.analyze(text, existing_context=None)
 
-            if os.path.exists(target_path):
-                new_hash = hashlib.md5(content.encode("utf-8")).hexdigest()
-                with open(target_path, 'rb') as f:
-                    old_hash = hashlib.md5(f.read()).hexdigest()
-                
-                if new_hash == old_hash:
-                    return True # 変更なしスキップ
-                
-                if self.backup_existing:
-                    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-                    shutil.copy2(target_path, f"{target_path}.{timestamp}.bak")
+        # IntentInspector が抽出した補足情報があればマージ
+        if intent.get("framework") and not context.get("framework"):
+            context["framework"] = intent["framework"]
+        if intent.get("project_name") and context.get("project_name") in (None, "generated-app", "custom-domain-studio"):
+            context["project_name"] = intent["project_name"]
 
-            with open(target_path, "w", encoding="utf-8") as f:
-                f.write(content)
-            logger.info(f"保存完了: {target_path}")
-            return True
-        except Exception as e:
-            logger.error(f"保存エラー ({relative_path}): {str(e)}")
-            return False
+        # 毎回同じアプリにならないよう、明示指定がない限り architecture トレースを無効化
+        context.pop("architecture", None)
 
-    # 
-    # 3. 最強ツリーパーサー
-    # 
-    def _parse_tree_to_dict(self, text: str) -> dict:
-        """
-        会話文を無視し、絵文字(📁)や階層(├──)から深さを測定して完全な辞書を生成する最強パーサー
-        """
-        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-        parsed = []
-        
-        # パス1: 行ごとの深さと名前を抽出
-        for line in lines:
-            line = line.split('#')[0].rstrip()
-            if '```' in line or not line.strip(): 
-                continue
-            
-            # ツリー記号や空白のプレフィックスと、ファイル名部分を分離
-            match = re.match(r'^([\s│├└─]*)(?:📁\s*)?(.*)$', line)
-            if not match: 
-                continue
-            
-            prefix, name = match.groups()
-            name = name.strip()
-            if not name: 
-                continue
-            
-            # ディレクトリかどうかの判定 (📁アイコンがあるか、末尾が / か)
-            # ※今回のようにいきなりディレクトリから始まるケースも考慮
-            is_dir = "📁" in line or name.endswith("/") or name.startswith("📁")
-            name = name.replace("📄", "").replace("📁", "").strip().rstrip("/")
-            
-            # プレフィックスの文字数をそのまま深さ（インデント量）とする
-            depth = len(prefix)
-            parsed.append({"depth": depth, "name": name, "is_dir": is_dir})
-
-        if not parsed: 
-            return {}
-
-        # パス2: 論理的な階層(0, 1, 2...)に正規化
-        unique_depths = sorted(list(set(p['depth'] for p in parsed)))
-        depth_map = {d: i for i, d in enumerate(unique_depths)}
-
-        structure = {}
-        path_stack = []
-
-        # パス3: ディレクトリ構造の辞書に変換
-        for p in parsed:
-            logical_depth = depth_map[p['depth']]
-            name = p['name']
-            
-            # 現在の深さに合わせてスタックを切り詰める（親ディレクトリに戻る処理）
-            path_stack = path_stack[:logical_depth]
-            
-            # 次の要素が自分より深い位置にあるかチェックして、ディレクトリ判定を補強
-            is_folder = p['is_dir']
-            current_index = parsed.index(p)
-            if current_index + 1 < len(parsed):
-                next_p = parsed[current_index + 1]
-                if depth_map[next_p['depth']] > logical_depth:
-                    is_folder = True
-
-            if is_folder:
-                path_stack.append(name)
-                full_path = "/".join(path_stack)
-                if full_path not in structure:
-                    structure[full_path] = []
-            else:
-                parent_path = "/".join(path_stack) if path_stack else "."
-                if parent_path not in structure:
-                    structure[parent_path] = []
-                structure[parent_path].append(name)
-
-        return structure
-
-    # 
-    # 4. メイン処理
-    # 
-    async def handle(self, message: Any) -> Tuple[str, Any]:
-        print("⚡ [DeploymentHandler] 新型アルゴリズムでツリーをパースします！", flush=True)
-        msg_str = self._get_text(message)
-        
-        try:
-            # 会話文やノイズを無視して、いきなり綺麗な辞書を作る
-            folders_dict = self._parse_tree_to_dict(msg_str)
-            
-            if not folders_dict:
-                return "text", " ツリー構造を検出できませんでした。罫線(├──)やインデントを含むフォーマットか確認してください。"
-            
-            # set.py のコード生成
-            set_py_code = f"""# set.py
-import os
-
-def init_structure():
-    base_path = os.getcwd()
-    print(f"📁 Initializing empty boxes under: {{base_path}}")
-    
-    structure = {repr(folders_dict)}
-    
-    for folder, files in structure.items():
-        if folder == ".":
-            target_dir = base_path
-        else:
-            target_dir = os.path.join(base_path, folder.replace("/", os.sep))
-            
-        os.makedirs(target_dir, exist_ok=True)
-        
-        for f in files:
-            file_path = os.path.join(target_dir, f)
-            if not os.path.exists(file_path):
-                with open(file_path, "w", encoding="utf-8") as file:
-                    file.write("")
-                print(f"  📄 Created Empty: {{os.path.relpath(file_path, base_path)}}")
-
-    print("\\n✅ Setup Completed successfully!")
-
-if __name__ == "__main__":
-    init_structure()
-"""
-
-            response_message = (
-                f"どんな形式からでもフォルダツリーをダイレクトに再構築しました！\n"
-                f"以下のコードを `set.py` として保存し実行することで、空箱で一括構成できます。\n\n"
-                f"```python\n{set_py_code}\n```"
+        # ChatOrchestrator が検索したプラグイン知識を要約して要件へ注入
+        if loaded_knowledge:
+            knowledge_summaries = []
+            for item in loaded_knowledge[:4]:
+                title = item.get("title") or item.get("name") or item.get("id") or "Knowledge"
+                desc = item.get("description") or ""
+                content_preview = str(item.get("content") or "")[:1500]
+                knowledge_summaries.append(
+                    {
+                        "title": title,
+                        "description": desc,
+                        "reference": content_preview,
+                    }
+                )
+            context["knowledge_references"] = knowledge_summaries
+            context.setdefault("raw_requirements", []).append(
+                f"参照ナレッジ({len(knowledge_summaries)}件)の仕様・データをアプリ設計に反映すること"
             )
-            
-            # フロント側のUIブロックエラーを防ぐため、安全にテキストとして返す
-            return "text", response_message
 
-        except Exception as e:
-            traceback.print_exc()
-            return "text", f"解析中にエラーが発生しました: {str(e)}"
+        # 過去のユーザー嗜好シグナルがあれば軽量に反映
+        profile = signals.get("project_profile")
+        if isinstance(profile, Mapping) and profile.get("tech_stack"):
+            context["preferred_tech_stack"] = list(profile["tech_stack"])
+
+        return context
+
+    async def _handle_project_generation(
+        self,
+        text: str,
+        intent: Dict[str, Any],
+        loaded_knowledge: List[Dict[str, Any]],
+        signals: Dict[str, Any],
+    ) -> Tuple[str, Any]:
+        """ProjectBuildService を非同期スレッドで実行し、ProjectBuildBlock 形式で返す。"""
+        llm_available = False
+        if self.llm_engine is not None:
+            avail = getattr(self.llm_engine, "is_available", False)
+            llm_available = bool(avail() if callable(avail) else avail)
+
+        if not llm_available:
+            logger.warning(
+                "⚠️ [DeploymentHandler] LocalLLMEngine が利用不可のため、"
+                "決定論的テンプレートフォールバックで生成します。"
+            )
+
+        project_context = self._build_project_context(
+            text=text,
+            intent=intent,
+            loaded_knowledge=loaded_knowledge,
+            signals=signals,
+        )
+
+        # 同期の LLM 推論・ファイル I/O でイベントループを止めないよう to_thread で実行
+        build_result = await asyncio.to_thread(
+            self.build_service.build,
+            project_context=project_context,
+            use_ai=llm_available,
+            clean_existing=True,
+        )
+        result_dict = build_result.to_dict()
+
+        planning_source = (
+            (result_dict.get("plan") or {})
+            .get("metadata", {})
+            .get("planning_source", "unknown")
+        )
+        llm_file_count = sum(
+            1
+            for item in result_dict.get("generation", [])
+            if item.get("source") == "llm"
+        )
+        logger.info(
+            "🏗️ [DeploymentHandler] ビルド完了: project=%s status=%s planning_source=%s llm_files=%d/%d",
+            result_dict.get("project_name"),
+            result_dict.get("status"),
+            planning_source,
+            llm_file_count,
+            len(result_dict.get("generation", [])),
+        )
+
+        summary_message = (
+            f"{result_dict.get('message', 'プロジェクトを生成しました。')}\n"
+            f"・設計方式: `{planning_source}` / LLM生成ファイル数: `{llm_file_count}`件"
+        )
+        if not llm_available:
+            summary_message += (
+                "\n⚠️ ローカルLLMモデルが未検出のため、標準テンプレート構成で生成しました。"
+            )
+
+        return "ui_code", {
+            "message": summary_message,
+            "intent": intent,
+            "signals": signals,
+            "blocks": [
+                {
+                    "type": "ProjectBuildBlock",
+                    "props": result_dict,
+                }
+            ],
+        }
+
+    # ========================================================
+    # Route B: Deployment Knowledge Search
+    # ========================================================
+
+    def _build_router_signals(self, intent: Dict[str, Any]) -> Dict[str, Any]:
+        signals: Dict[str, Any] = {"domain": "deployment"}
+        keys = (
+            "mode",
+            "actions",
+            "targets",
+            "target_categories",
+            "deployment_metrics",
+            "deployment_surface",
+            "deployment_theme",
+            "detected_language",
+        )
+        for key in keys:
+            value = intent.get(key)
+            if value not in (None, "", [], {}):
+                signals[key] = value
+
+        active_context = intent.get("deployment_theme") or intent.get("deployment_surface")
+        if active_context:
+            signals["active_context"] = active_context
+        return signals
+
+    async def _handle_deployment_knowledge(
+        self, text: str, intent: Dict[str, Any]
+    ) -> Tuple[str, Any]:
+        signals = self._build_router_signals(intent)
+
+        route_result = self.router.route(text, signals=signals)
+        file_paths = getattr(route_result, "file_paths", None) or []
+
+        if not file_paths:
+            return "text", {
+                "message": "デプロイ関連のKnowledge候補を見つけられませんでした。",
+                "signals": signals,
+                "blocks": [],
+            }
+
+        prompt = self.search_engine.search(
+            message=text,
+            file_paths=file_paths,
+            use_manager_prefilter=True,
+            manager_force_rebuild=False,
+            limit=5,
+        )
+
+        blocked, guard_message = self.knowledge_orchestra.guard_before_finalize(
+            relative_dir_path="analyzed_results",
+            force_rebuild=False,
+            latest_only=True,
+        )
+        if blocked:
+            return "text", {
+                "message": str(guard_message),
+                "signals": signals,
+                "blocks": [],
+            }
+
+        return "ui_code", {
+            "message": str(prompt),
+            "intent": intent,
+            "signals": signals,
+            "blocks": [
+                {
+                    "type": "DeploymentAnalysisBlock",
+                    "props": {
+                        "handler": "DeploymentHandler",
+                        "mode": intent.get("mode"),
+                        "deploymentSurface": intent.get("deployment_surface"),
+                        "deploymentTheme": intent.get("deployment_theme"),
+                        "fileCount": len(file_paths),
+                        "files": [str(path) for path in file_paths],
+                    },
+                }
+            ],
+        }
+
+    # ========================================================
+    # Main Entrypoint
+    # ========================================================
+
+    async def handle(self, message: Any) -> Tuple[str, Any]:
+        """
+        ChatOrchestrator からの ChatRequest または単体メッセージを受け取り、
+        適切な生成・構築パイプラインを実行して ('text' | 'ui_code', payload) を返す。
+        """
+        text = self._get_text(message)
+        logger.info("🚀 DeploymentHandler: %s", text[:120])
+
+        try:
+            intent = self._get_intent(message, text)
+            loaded_knowledge = self._get_loaded_knowledge(message)
+            signals = self._get_signals(message)
+
+            # 1. ツリー構造からの空箱生成
+            if self._is_project_structure(text, intent):
+                logger.info("📦 Project structure mode")
+                raw = await self.project_structure_service.handle(text)
+                if isinstance(raw, tuple) and len(raw) == 2:
+                    return raw
+                return "text", {"message": str(raw), "blocks": []}
+
+            # 2. フルアプリ自動生成（LLM + Knowledge + Validation + Repair + ZIP）
+            if self._is_project_generation(text, intent):
+                logger.info("🏗️ Project generation mode")
+                return await self._handle_project_generation(
+                    text=text,
+                    intent=intent,
+                    loaded_knowledge=loaded_knowledge,
+                    signals=signals,
+                )
+
+            # 3. デプロイ・ホスティング知識検索
+            return await self._handle_deployment_knowledge(text, intent)
+
+        except Exception as exc:
+            logger.exception("DeploymentHandler error")
+            return "text", {
+                "message": f"DeploymentHandler error: {exc}",
+                "blocks": [],
+            }
