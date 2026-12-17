@@ -1,0 +1,27 @@
+:root { font: 16px/1.6 system-ui, sans-serif; color: #23382f; background: #f4f6ef; }
+body { margin: 0; }
+main { width: min(840px, calc(100% - 32px)); margin: 36px auto; }
+header, section { padding: clamp(16px, 4vw, 30px); border: 1px solid #d8e0d4; border-radius: 12px; background: #fffefa; margin: 12px 0; overflow-wrap: anywhere; }
+h1, h2, h3 { line-height: 1.3; margin: 0 0 .65em; }
+p, dd { white-space: pre-wrap; }
+dd { margin: 0 0 .7em; }
+dt { font-weight: 700; }
+label { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
+input { accent-color: #155a42; flex: none; inline-size: 17px; block-size: 17px; }
+details { border-top: 1px solid #d8e0d4; padding: 8px 0 16px; }
+summary { cursor: pointer; }
+#revision { color: #4b6154; }
+#status:empty { display: none; }
+.record-list article, #business form { border: 1px solid #d8e0d4; border-radius: 9px; padding: 14px; margin: 12px 0; }
+#business form label { display: grid; gap: 4px; margin: 8px 0; }
+#business form input, #business form select { inline-size: min(100%, 26rem); block-size: auto; flex: auto; }
+#business button, #business input, #business select { font: inherit; color: inherit; padding: 6px 9px; border-radius: 6px; border: 1px solid #9aaea1; background: #fff; }
+#business button { cursor: pointer; }
+#business button[type="submit"] { background: #155a42; color: white; }
+#business button:disabled { opacity: .55; cursor: wait; }
+.record-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+[data-error="true"] { color: #8b291d; }
+#business p:empty, .record-actions:empty { display: none; }
+
+.workflow-canvas { overflow: auto; margin: 10px 0; }
+.workflow-canvas svg { display: block; width: 100%; min-width: 680px; }

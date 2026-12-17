@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>企画ワークスペース</title>
+  <link rel="stylesheet" href="/workspace.css">
+  <script type="module" src="/workspace.js"></script>
+</head>
+<body>
+  <div class="workspace-header">
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="企画ワークスペースのホーム">
+      <span class="brand-mark" aria-hidden="true">T</span>
+      <span>企画ワークスペース</span>
+    </a>
+    <div class="top-actions" id="top-actions" hidden>
+      <span id="document-state" class="metadata"></span>
+      <button type="button" id="disconnect" class="quiet">閉じる</button>
+      <button type="button" id="save" class="primary">保存する</button>
+    </div>
+  </header>
+
+  <p id="status" class="status" role="status" aria-live="polite" hidden></p>
+  </div>
+
+  <main id="welcome" class="welcome">
+    <section class="welcome-intro" aria-labelledby="welcome-title">
+      <h1 id="welcome-title">企画を、<br>実装できる設計へ。</h1>
+      <p>目的とスコープを整理し、ユースケースを画面・API・クラスに紐づけます。</p>
+    </section>
+    <section class="welcome-forms" aria-label="プロジェクトへの接続">
+      <form id="open-project" class="connection">
+        <h2>プロジェクトを開く</h2>
+        <label for="pid">プロジェクトID</label>
+        <input id="pid" required autocomplete="off" autocapitalize="none" spellcheck="false">
+        <label for="token">個別トークン</label>
+        <input id="token" required type="password" autocomplete="off">
+        <button class="primary" type="submit">開く</button>
+      </form>
+      <form id="create-project" class="connection" hidden>
+        <h2>新しいプロジェクト</h2>
+        <label for="new-title">企画名</label>
+        <input id="new-title" required maxlength="120" autocomplete="off">
+        <label for="new-pid">プロジェクトID</label>
+        <input id="new-pid" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="pid-hint">
+        <small id="pid-hint">半角英数字、ハイフン、アンダースコア</small>
+        <label for="editor-name">編集者名</label>
+        <input id="editor-name" required maxlength="80" autocomplete="off">
+        <button type="submit">作成する</button>
+      </form>
+    </section>
+  </main>
+
+  <main id="workspace" class="workspace" hidden>
+    <aside class="sidebar" aria-label="プロジェクト内の移動">
+      <p id="project-id" class="metadata"></p>
+      <h2 id="project-name"></h2>
+      <nav id="navigation" aria-label="編集セクション">
+        <button type="button" data-panel="proposal" aria-current="page">企画書</button>
+        <button type="button" data-panel="usecases">ユースケース</button>
+        <button type="button" data-panel="design">設計・クラス図</button>
+        <button type="button" data-panel="architecture">アーキテクチャ図</button>
+        <button type="button" data-panel="sources">コードから企画書</button>
+        <button type="button" data-panel="review">レビュー・履歴</button>
+        <button type="button" data-panel="build">プロジェクト生成</button>
+      </nav>
+    </aside>
+
+    <div class="main-content">
+      <section class="token-card card" id="new-token-card" aria-labelledby="new-token-title" hidden>
+        <h2 id="new-token-title">編集トークンを控える</h2>
+        <p>このトークンでプロジェクトを再度開けます。表示は今回限りです。</p>
+        <label for="new-token">個別トークン</label>
+        <div class="toolbar">
+          <input id="new-token" readonly autocomplete="off">
+          <button type="button" id="copy-token">コピー</button>
+          <button type="button" id="dismiss-token">閉じる</button>
+        </div>
+      </section>
+
+      <fieldset id="editor" disabled>
+        <section id="panel-proposal" class="panel">
+          <div class="panel-heading">
+            <div><h1>企画書</h1><p>プロジェクトの目的と、完了の条件をまとめます。</p></div>
+            <button type="button" id="markdown">Markdown出力</button>
+          </div>
+          <div id="proposal-fields" class="card form-grid">
+            <label class="wide">企画名
+              <input id="proposal-title" data-proposal="title" maxlength="120" placeholder="例：チーム向けの障害対応ノート">
+            </label>
+            <label class="wide">背景・概要
+              <textarea id="overview" data-proposal="overview" maxlength="20000" rows="5" placeholder="今どんな課題があり、何を作りますか？"></textarea>
+            </label>
+            <label>対象ユーザー
+              <textarea id="audience" data-proposal="audience" maxlength="1000" rows="4"></textarea>
+            </label>
+            <label>目的・成功指標
+              <textarea id="goals" data-proposal="goals" maxlength="4000" rows="4"></textarea>
+            </label>
+            <label>スコープ
+              <textarea id="scope" data-proposal="scope" maxlength="4000" rows="4"></textarea>
+            </label>
+            <label>受け入れ条件
+              <textarea id="acceptance" data-proposal="acceptance" maxlength="4000" rows="4"></textarea>
+            </label>
+            <details class="wide">
+              <summary>ユースケースメモ</summary>
+              <label for="usecases" class="visually-hidden">ユースケースメモ</label>
+              <textarea id="usecases" data-proposal="usecases" maxlength="20000" rows="4"></textarea>
+            </details>
+          </div>
+        </section>
+
+        <section id="panel-usecases" class="panel" hidden>
+          <div class="panel-heading">
+            <div><h1>ユースケース</h1><p>利用者の操作と、システムの振る舞いを定義します。</p></div>
+            <button type="button" id="ucadd" data-write>ユースケース追加</button>
+          </div>
+          <div id="ucitems" class="stack"></div>
+          <section class="card diagram-card">
+            <h2>ユースケース図</h2>
+            <div class="canvas"><svg id="ucdiagram" role="img" aria-label="ユースケース図"></svg></div>
+          </section>
+        </section>
+
+        <section id="panel-design" class="panel" hidden>
+          <div class="panel-heading"><div><h1>設計・クラス図</h1><p>ユースケースを画面、API、クラスに対応付けます。</p></div></div>
+          <section class="card stack">
+            <h2>概念クラス図</h2>
+            <div class="toolbar">
+              <label>クラス名 <input id="name" maxlength="100" data-write></label>
+              <button type="button" id="add" data-write>クラス追加</button>
+            </div>
+            <div id="classes" class="stack"></div>
+            <div class="toolbar">
+              <label>関連元 <select id="source" data-write></select></label>
+              <label>関連先 <select id="target" data-write></select></label>
+              <button type="button" id="link" data-write>関連追加</button>
+            </div>
+            <div id="class-links" class="stack"></div>
+            <div class="canvas"><svg id="diagram" role="img" aria-label="クラス図"></svg></div>
+            <details>
+              <summary>XMI入出力</summary>
+              <p>クラス、型なし属性、二項関連に対応しています。</p>
+              <div class="toolbar">
+                <label>XMIファイル <input id="xmifile" type="file" accept=".xmi,.xml" data-write></label>
+                <button type="button" id="xmiimport" data-write>XMIを取り込む</button>
+                <button type="button" id="export">保存済みXMI出力</button>
+              </div>
+            </details>
+          </section>
+          <section class="card stack" id="tracepanel">
+            <h2>設計対応表</h2>
+            <details>
+              <summary>動く業務画面を生成するための書き方</summary>
+              <p>例として GET /api/loans、POST /api/loans、PATCH /api/loans/{id} を追加します。同じユースケースを業務クラスと各API候補に関連付けるか、API候補で業務クラスを選びます。</p>
+              <p>クラス属性は <code>備品名:text!, 数量:int&gt;=1!, 状態:enum(貸出中|返却済)=貸出中</code> のように入力できます。<code>!</code> は必須を表します。</p>
+              <p>返却操作を作る場合は POST /api/loans/{id}/return を追加し、状態属性に「状態」、遷移元に「貸出中」、遷移先に「返却済」を入力します。</p>
+            </details>
+            <div id="designitems" class="stack"></div>
+            <div class="toolbar">
+              <button type="button" id="screenadd" data-write>画面追加</button>
+              <button type="button" id="apiadd" data-write>API候補追加</button>
+            </div>
+            <h3>ユースケースと設計要素の関連</h3>
+            <div class="toolbar">
+              <label>ユースケース <select id="traceuc" data-write></select></label>
+              <label>対象 <select id="tracetarget" data-write></select></label>
+              <button type="button" id="traceadd" data-write>関連付ける</button>
+            </div>
+            <div id="tracelist" class="stack"></div>
+          </section>
+        </section>
+
+        <section id="panel-architecture" class="panel" hidden>
+          <div class="panel-heading">
+            <div><h1>アーキテクチャ図</h1><p>業務ルール、クラス、機器構成と信号の設計を図で確認します。</p></div>
+          </div>
+          <section class="card stack">
+            <div class="toolbar">
+              <button type="button" class="primary" id="refresh-design">設計図を表示・更新</button>
+              <label>表示する図 <select id="design-kind" disabled></select></label>
+            </div>
+            <p id="design-notice" class="metadata" aria-live="polite"></p>
+            <div id="design-previews" class="stack"></div>
+          </section>
+          <section class="card stack">
+            <h2>機器と接続</h2>
+            <div id="hardware-devices" class="stack"></div>
+            <div class="toolbar">
+              <button type="button" id="add-device" data-write>機器追加</button>
+              <button type="button" id="add-connection" data-write>接続追加</button>
+            </div>
+            <div id="hardware-links" class="stack"></div>
+          </section>
+          <section class="card stack">
+            <h2>タイミングの設計値</h2>
+            <p>0 msの初期値と、値が変わる時刻を昇順に入力します。</p>
+            <div id="timing-signals" class="stack"></div>
+            <div><button type="button" id="add-signal" data-write>信号追加</button></div>
+          </section>
+        </section>
+        <section id="panel-sources" class="panel" hidden>
+          <div class="panel-heading">
+            <div><h1>コードから企画書</h1><p>Python、Rust、Kotlinの宣言やルート候補を、出典付きで下書きにします。</p></div>
+          </div>
+          <section class="card stack">
+            <h2>解析するコード</h2>
+            <div class="toolbar">
+              <label>ソースファイル <input id="source-input" type="file" accept=".py,.rs,.kt" multiple data-write></label>
+              <button type="button" id="analyze-files" data-write>ファイルを解析</button>
+            </div>
+            <div class="toolbar">
+              <label>ソースフォルダー <input id="directory-input" type="file" webkitdirectory multiple data-write></label>
+              <button type="button" id="analyze-directory" data-write>フォルダーを解析</button>
+            </div>
+            <p class="metadata">解析結果は相対パスごとに更新します。背景、対象ユーザー、目的は企画書で確認してください。</p>
+            <div id="source-results" class="stack"></div>
+          </section>
+          <section class="card stack">
+            <h2>出典付き企画書下書き</h2>
+            <div><button type="button" id="show-code-draft">下書きを表示</button></div>
+            <div id="code-draft-box" class="stack" hidden>
+              <label>Markdown下書き <textarea id="code-draft" rows="14" maxlength="300000" data-write></textarea></label>
+              <div class="toolbar">
+                <button type="button" id="download-code-draft">Markdownをダウンロード</button>
+                <button type="button" id="refresh-code-draft" data-write>解析結果から下書きを作り直す</button>
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <section id="panel-build" class="panel" hidden>
+          <div class="panel-heading">
+            <div><h1>プロジェクト生成</h1><p>保存した企画書を使い、起動できるひな型をZIPにまとめます。</p></div>
+          </div>
+          <section class="card stack">
+            <h2>生成する</h2>
+            <p>API候補と業務クラスをもとに、登録・一覧・更新・削除の画面とAPIを生成します。指定した状態遷移と入力チェックも適用します。</p>
+            <p id="build-source" class="metadata"></p>
+            <div class="toolbar">
+              <button type="button" class="primary" id="generate-build" data-write>プロジェクトを生成</button>
+            </div>
+          </section>
+          <section class="card stack">
+            <h2>生成結果</h2>
+            <div id="build-results" aria-live="polite"></div>
+          </section>
+        </section>
+
+        <section id="panel-review" class="panel" hidden>
+          <div class="panel-heading"><div><h1>レビュー・履歴</h1><p>設計の記入漏れ、参照切れ、保存履歴を確認します。</p></div></div>
+          <section class="card stack">
+            <h2>設計チェック</h2>
+            <div class="toolbar">
+              <button type="button" id="reviewdraft" data-write>編集中の設計をチェック</button>
+              <button type="button" id="reviewsaved">保存済みの設計をチェック</button>
+            </div>
+            <div id="reviewresult" aria-live="polite"></div>
+          </section>
+          <section class="card stack">
+            <h2>保存履歴</h2>
+            <div class="toolbar">
+              <button type="button" id="history">履歴を取得</button>
+              <button type="button" id="reload">最新版を取得</button>
+              <button type="button" id="backup">編集中のJSONを保存</button>
+            </div>
+            <div id="log" aria-live="polite"></div>
+            <div id="revision-view" aria-live="polite"></div>
+          </section>
+        </section>
+      </fieldset>
+    </div>
+  </main>
+</body>
+</html>
