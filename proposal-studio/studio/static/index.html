@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>企画書スタジオ</title>
+  <link rel="stylesheet" href="./static/style.css">
+  <script type="module" src="./static/app.js"></script>
+</head>
+<body>
+  <div class="top">
+    <header class="bar">
+      <div class="identity"><span aria-hidden="true" class="symbol">P</span><strong>企画書スタジオ</strong></div>
+      <div class="actions">
+        <button id="new" type="button" class="quiet">新規</button>
+        <button id="open" type="button">ZIP・JSONを開く</button>
+        <input id="package" type="file" accept=".zip,.json" hidden>
+        <button id="save" type="button">保存</button>
+        <button id="export-zip" type="button" class="primary">ZIP出力</button>
+      </div>
+    </header>
+    <p id="status" class="status" role="status" aria-live="polite" hidden></p>
+  </div>
+
+  <main class="workspace">
+    <aside class="sidebar" aria-label="企画書の編集">
+      <p class="caption">プロジェクト</p>
+      <h2 id="project-title">名称未設定</h2>
+      <p id="project-version" class="caption"></p>
+      <nav aria-label="編集メニュー" id="nav">
+        <button type="button" data-panel="proposal" aria-current="page">企画書</button>
+        <button type="button" data-panel="source">コード解析</button>
+        <button type="button" data-panel="design">設計一覧</button>
+        <button type="button" data-panel="planning">前提・異常時・運用</button>
+      </nav>
+    </aside>
+
+    <fieldset id="work" class="workspace-panel" disabled>
+      <section id="panel-proposal" data-view>
+        <header class="section-head">
+          <div><h1>企画書</h1><p>利用者、目的、実装の範囲を整理します。</p></div>
+          <div class="actions">
+            <button type="button" data-export="PROPOSAL.md">Markdown出力</button>
+            <button type="button" data-export="proposal.json">To用JSON</button>
+          </div>
+        </header>
+        <div class="card grid" id="proposal-fields">
+          <label class="wide">企画名<input maxlength="120" data-field="proposal.title"></label>
+          <label class="wide">背景・概要<textarea rows="5" maxlength="20000" data-field="overview"></textarea></label>
+          <label>対象ユーザー<textarea rows="3" maxlength="1000" data-field="proposal.audience"></textarea></label>
+          <label>目的・成功指標<textarea rows="3" maxlength="4000" data-field="proposal.goals"></textarea></label>
+          <label>スコープ<textarea rows="4" maxlength="4000" data-field="proposal.scope"></textarea></label>
+          <label>受け入れ条件<textarea rows="4" maxlength="4000" data-field="proposal.acceptance"></textarea></label>
+          <label class="wide">ユースケースメモ<textarea rows="3" maxlength="20000" data-field="usecases"></textarea></label>
+        </div>
+        <section class="group">
+          <header class="section-head"><h2>ユースケース</h2><button type="button" id="add-usecase">ユースケース追加</button></header>
+          <div id="usecases" class="stack"></div>
+        </section>
+      </section>
+
+      <section id="panel-source" data-view hidden>
+        <header class="section-head">
+          <div><h1>コード解析</h1><p>ソースを実行せずに、宣言と出典を拾います。</p></div>
+          <button type="button" data-export="SOURCE_ANALYSIS.md">解析Markdown出力</button>
+        </header>
+        <section class="card stack">
+          <h2>ソースを追加</h2>
+          <p id="supported" class="caption"></p>
+          <div class="file-actions">
+            <label>ソースファイル <input id="sources" type="file" multiple></label>
+            <button type="button" id="analyze-files">ファイルを解析</button>
+          </div>
+          <div class="file-actions">
+            <label>ソースフォルダー <input id="directory" type="file" webkitdirectory multiple></label>
+            <button type="button" id="analyze-directory">フォルダーを解析</button>
+          </div>
+        </section>
+        <section class="group stack">
+          <header class="section-head">
+            <h2 id="findings-count">解析結果</h2>
+            <label class="filter">言語で絞り込む <select id="language-filter"></select></label>
+          </header>
+          <div id="findings" class="stack"></div>
+        </section>
+        <section class="card stack">
+          <h2>下書き</h2>
+          <button type="button" id="create-draft">最新の解析から下書きを作成</button>
+          <label>編集用Markdown <textarea id="source-draft" rows="16" maxlength="300000"></textarea></label>
+          <p class="caption">ここで確認・追記した文章は企画書の編集済み下書きとしてZIPに含まれます。</p>
+        </section>
+      </section>
+
+      <section id="panel-planning" data-view hidden>
+        <header class="section-head">
+          <div><h1>前提・異常時・運用</h1><p>誰が、どの環境で、どのような制約のもとで使うかを決めます。</p></div>
+          <button type="button" data-export="PLANNING.md">運用Markdown出力</button>
+        </header>
+        <section class="card stack">
+          <label class="filter">企画テーマ <select id="planning-theme"></select></label>
+          <details>
+            <summary>セキュリティ・IoTの企画で確認すること</summary>
+            <p>セキュリティでは、守る資産、権限の境界、検知・監査、現場の運用負担を確認します。安全性と使いやすさが競合する場面では、判断理由を残します。</p>
+            <p>IoTでは、物理環境、通信断・電源断・センサー誤差、更新や交換の手順を確認します。電池寿命・費用・通信頻度の優先順位を決めます。</p>
+            <p>画面だけでは分からない条件を記録し、未確認の項目は検証計画に残します。</p>
+          </details>
+        </section>
+        <section id="planning-fields" class="card grid"></section>
+        <div class="actions">
+          <button type="button" id="planning-to-overview">To用の企画書本文に反映</button>
+        </div>
+      </section>
+
+      <section id="panel-design" data-view hidden>
+        <header class="section-head">
+          <div><h1>設計一覧</h1><p>取り込んだ設計と、採用した型・API候補を確認します。</p></div>
+        </header>
+        <section class="card stack">
+          <h2>設計図</h2>
+          <div class="file-actions">
+            <button type="button" id="load-design">設計図を表示・更新</button>
+            <label>図を選ぶ <select id="design-kind" disabled></select></label>
+          </div>
+          <div id="preview-diagram" class="stack"></div>
+        </section>
+        <div class="card stack">
+          <h2>設計クラス</h2><div id="classes" class="stack"></div>
+          <h2>API候補</h2><div id="endpoints" class="stack"></div>
+          <h2>保存されている設計データ</h2><div id="design-summary" class="stack"></div>
+        </div>
+      </section>
+    </fieldset>
+  </main>
+</body>
+</html>
