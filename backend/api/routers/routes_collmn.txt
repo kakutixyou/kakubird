@@ -1,0 +1,8 @@
+routes/ が「もう増やさなくていい状態」になる最終形会計、クラウド、歴史、植物、音楽など、どんな新しいシチュエーションが追加されても、バックエンドの仕事は突き詰めると 以下の6つの窓口（ルーター） に収束します。役割（もう増えない6つの routes/）担当する仕事
+会計・クラウドが来たときの動き
+routes_chat.py会話・オーケストレーション・思考の分岐「会計の質問だ」「クラウドの質問だ」と振り分ける入口
+routes_knowledge.pyJSON / CSV / SQLite の検索・保存・更新会計の勘定科目CSVやAWS料金JSONを KnowledgeManager 経由で引くだけ
+routes_compute.py　Pythonでの数値計算・シミュレーション・採点ROE/ROA計算やクラウド月額試算を実行する（数式データを渡すだけ）
+routes_external.py外部ネット通信・スクレイピング・API連携EDINETのIRデータ取得や外部Web検索を代行する
+routes_media_io.pyファイル生成・変換・ハードウェア通信帳票のExcel/PDF出力、動画書き出し、Sonic PiへのOSC送信
+routes_system.pyプロジェクト解析・ログ監視・設定管理自分のコード解析やセキュリティルール適用
