@@ -30,7 +30,12 @@ from api.services.handlers.ChatHandler.state_restore import restore_state
 
 from .evaluation import clean_generated_text, evaluate_candidate
 from .GagRuleEngine import GagEvaluation, GagRuleEngine, GagRuleProfile
-from .generator import DEFAULT_WORD_BANK, generate_gag_once, synthesize_fallback_gag
+from .generator import (
+    DEFAULT_WORD_BANK,
+    generate_gag_discussion,
+    generate_gag_once,
+    synthesize_fallback_gag,
+)
 from .output_formatter import format_gag_output
 from .profile_store import (
     load_gag_history,
@@ -38,7 +43,11 @@ from .profile_store import (
     load_user_history_texts,
     save_turn_data,
 )
-from .prompt_builder import build_gag_prompt, build_retry_feedback
+from .prompt_builder import (
+    apply_gag_discussion_rules,
+    build_gag_prompt,
+    build_retry_feedback,
+)
 
 try:
     from tools.gag.gag_tool import GagTool
@@ -189,6 +198,16 @@ class Gaghandler(BaseHandler):
             )
 
             gags, best_eval, advice_data, source = batch_result
+            if rules.get("discussion_mode"):
+                advice_data["discussion"] = await asyncio.to_thread(
+                    self._generate_discussion,
+                    message,
+                    "\n".join(gags),
+                    analysis,
+                    state,
+                    summary,
+                    knowledge_data,
+                )
             final_text = format_gag_output(gags, best_eval, profile, advice_data, message, rules)
 
             # 生成したすべてのダジャレを履歴に記録して次回以降の被りを防ぐ
@@ -209,6 +228,7 @@ class Gaghandler(BaseHandler):
                     "gag_evaluation": best_eval.to_dict() if best_eval else {},
                     "gag_profile": profile.to_dict(),
                     "gemini_advice": advice_data,
+                    "gag_discussion": advice_data.get("discussion"),
                     "gag_list_count": len(gags),
                     "repeat_count": repeat_count,
                     "minimum_use": minimum_use,
@@ -232,6 +252,17 @@ class Gaghandler(BaseHandler):
             synonym_hint,
             fresh_topic,
         )
+
+        if rules.get("discussion_mode"):
+            advice_data["discussion"] = await asyncio.to_thread(
+                self._generate_discussion,
+                message,
+                best_gag,
+                analysis,
+                state,
+                summary,
+                knowledge_data,
+            )
 
         if best_eval is None:
             best_eval = GagEvaluation(
@@ -261,6 +292,7 @@ class Gaghandler(BaseHandler):
                 "gag_evaluation": best_eval.to_dict(),
                 "gag_profile": profile.to_dict(),
                 "gemini_advice": advice_data,
+                "gag_discussion": advice_data.get("discussion"),
                 "repeat_count": repeat_count,
                 "minimum_use": minimum_use,
                 "synonym_hint": synonym_hint,
@@ -477,6 +509,54 @@ class Gaghandler(BaseHandler):
 
         return best_gag, best_eval, {}, best_source
 
+    def _generate_discussion(
+        self,
+        user_message: str,
+        gag_text: str,
+        analysis: Dict[str, Any],
+        state: Any,
+        summary: Dict[str, Any],
+        knowledge_data: Any,
+    ) -> str:
+        discussion = generate_gag_discussion(
+            user_message=user_message,
+            gag_text=gag_text,
+            local_llm=self.local_llm,
+            analysis=analysis,
+            state=state,
+            summary=summary,
+            knowledge_data=knowledge_data,
+            debug=self._debug,
+        )
+        if discussion:
+            return discussion
+
+        if re.search(
+            r"copilot|copliot|コパイロット",
+            f"{user_message} {gag_text}",
+            re.IGNORECASE,
+        ):
+            connection = (
+                "GitHub Copilotとのつながり: コードを補助するCopilotと、"
+                "言葉の候補を組み合わせるダジャレ作りを重ねています。"
+            )
+            question = (
+                "次の問い: Copilotの「コードを提案する働き」と「言葉を連想する働き」には、"
+                "どんな共通点がありそうですか？"
+            )
+        else:
+            connection = (
+                "話題とのつながり: ネタの題材と、そこから連想される別の意味を比べると、"
+                "言葉遊びの構造を見つけやすくなります。"
+            )
+            question = "次の問い: このネタのどの言葉から、別の意味や場面を連想しましたか？"
+
+        return (
+            "言葉の仕掛け: ネタ本文にある音の近さや意味の重なりを手掛かりに読み解けます。"
+            "本文にない仕掛けを決めつけず、どの語が意外な連想につながるかを一緒に探しましょう。\n"
+            f"{connection}\n{question}"
+        )
+
     @classmethod
     def _resolve_rules(cls, message: str, signals: Dict[str, Any], analysis: Dict[str, Any]) -> Dict[str, Any]:
         intent_analysis = signals.get("intent_analysis", {}) if isinstance(signals, dict) else {}
@@ -503,7 +583,7 @@ class Gaghandler(BaseHandler):
             if k not in rules or rules[k] in (None, "", [], 1, False):
                 rules[k] = v
 
-        return rules
+        return apply_gag_discussion_rules(message, rules)
 
     @staticmethod
     def _extract_fallback_rules(message: str) -> Dict[str, Any]:

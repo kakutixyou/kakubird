@@ -79,6 +79,10 @@ from .routing_rules import (
     is_security_or_lab_topic,
     is_terminal_command,
 )
+from .workplace_commands import (
+    build_workplace_command_prompt,
+    resolve_workplace_command,
+)
 
 
 class ChatHandler(BaseHandler):
@@ -188,6 +192,9 @@ class ChatHandler(BaseHandler):
         )
 
     async def calculate_score(self, message: str, current_signals: Optional[dict] = None) -> int:
+        if resolve_workplace_command(message):
+            return SCORES_PATHS.SCORE_WORKPLACE_COMMAND
+
         if is_minigpt_request(message):
             return SCORES_PATHS.SCORE_MINIGPT
 
@@ -259,6 +266,12 @@ class ChatHandler(BaseHandler):
     async def handle(self, request: Any) -> Tuple[str, Any]:
         msg = request.message if hasattr(request, KEYS.MESSAGE) else str(request or "")
         state, current_signals = self._resolve_state_and_signals(request)
+
+        workplace_command = resolve_workplace_command(msg)
+        if workplace_command:
+            command, user_input = workplace_command
+            prompt = build_workplace_command_prompt(command, user_input)
+            return RESP_TYPES.PROMPT, prompt
 
         # Mini-GPT コマンド（/minigpt / /minigpt_recover）
         if is_minigpt_request(msg):

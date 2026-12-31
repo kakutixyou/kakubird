@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from api.services.handlers.ChatHandler.llm_bridge import generate_with_local_llm
 from .GagRuleEngine import GagRuleProfile
+from .prompt_builder import build_gag_discussion_prompt
 
 _RECENT_GENERATED_GAGS: List[str] = []
 _MAX_RECENT_CACHE = 50
@@ -187,6 +188,7 @@ def _extract_past_gags_from_state(state: Any, rules: Dict[str, Any]) -> List[str
             for item in history[-20:]:
                 if isinstance(item, dict) and item.get("role") == "assistant":
                     content = str(item.get("content", "")).strip()
+                    content = content.split("🧠 【ネタの読み解き】", 1)[0].strip()
                     for line in content.splitlines():
                         clean_line = _strip_numbering(line)
                         if clean_line:
@@ -519,6 +521,33 @@ def _try_llm(
         if debug:
             debug(f"generate_with_local_llm failed: {exc}")
     return None
+
+
+def generate_gag_discussion(
+    user_message: str,
+    gag_text: str,
+    local_llm: Any,
+    analysis: Dict[str, Any],
+    state: Any,
+    summary: Dict[str, Any],
+    knowledge_data: Any,
+    debug: Optional[Callable[[str], None]] = None,
+) -> Optional[str]:
+    """生成したネタの解説と、対話を続ける質問を作る。"""
+    if local_llm is None:
+        return None
+
+    prompt = build_gag_discussion_prompt(user_message, gag_text)
+    response = _try_llm(
+        prompt,
+        local_llm,
+        analysis,
+        state,
+        summary,
+        knowledge_data,
+        debug,
+    )
+    return response.strip() if response else None
 
 
 def generate_gag_once(

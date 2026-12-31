@@ -209,6 +209,7 @@ class ScoreAndPathIds:
     DEFENSE_DEFAULT_ROLE: str = "analyst"
     DEFENSE_DEFAULT_NETWORK: str = "Host-Only"
     SCORE_MINIGPT: int = 120
+    SCORE_WORKPLACE_COMMAND: int = 115
     SCORE_QR: int = 110
     SCORE_GIS_HANDLER: int = 105
     SCORE_HIGH_RULE: int = 100
