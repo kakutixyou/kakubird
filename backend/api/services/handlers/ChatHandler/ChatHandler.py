@@ -13,9 +13,13 @@ backend/api/services/handlers/ChatHandler/ChatHandler.py
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.request import Request, urlopen
 
 from api.services.conversation.ConversationState import ConversationState
 from api.services.inspectors.IntentInSpector import IntentInspector
@@ -65,12 +69,19 @@ from .compat import (
     MODES,
     RESP_TYPES,
     SCORES_PATHS,
-    handle_text_url_to_qr,
-    is_minigpt_request,
-    is_qr_request,
 )
 from .explanation_formatter import UniversalExplanationFormatter
 from .lab_simulator import LabTerminalSimulator as BuiltInLabSimulator
+from .llm_bridge import generate_with_local_llm
+from .play_modes import (
+    PlayModeMatch,
+    check_play_mode_response,
+    detect_blackjack_command,
+    detect_play_mode,
+    play_mode_availability_error,
+    play_blackjack,
+)
+from .qr_helper import handle_text_url_to_qr, is_minigpt_request, is_qr_request
 from .result_builder import ResultBuilder
 from .routing_rules import (
     extract_search_keywords,
@@ -84,13 +95,28 @@ from .workplace_commands import (
     resolve_workplace_command,
 )
 
+# やり取りを KnowledgeRouter.py 用 JSON に変換するトリガーキーワード
+_JSON_EXPORT_KEYWORDS: Tuple[str, ...] = (
+    "jsonにして",
+    "json化",
+    "jsonで出力",
+    "json形式",
+    "jsonに変換",
+    "ナレッジ化",
+    "知識json",
+    "/to_json",
+)
+_SCORE_JSON_EXPORT: int = 115
+_SCORE_SAFE_FALLBACK: int = 20
+
 
 class ChatHandler(BaseHandler):
     """分割モジュールおよびサブハンドラー群を統括するメイン会話ハンドラー"""
 
-    def __init__(self, enable_debug: bool = False) -> None:
+    def __init__(self, enable_debug: bool = False, local_llm: Any = None) -> None:
         super().__init__()
         self.enable_debug = enable_debug
+        self.local_llm = local_llm
 
         base_dir = Path(__file__).resolve()
         candidate_roots = [
@@ -154,19 +180,32 @@ class ChatHandler(BaseHandler):
 
     @staticmethod
     def _resolve_state_and_signals(request: Any) -> Tuple[ConversationState, Dict[str, Any]]:
-        """request から ConversationState と current_signals を安全に取り出す。"""
-        state_obj = getattr(request, "conversation_state", None)
-        if not isinstance(state_obj, ConversationState) and isinstance(request, dict):
-            maybe_state = request.get("conversation_state")
-            if isinstance(maybe_state, ConversationState):
-                state_obj = maybe_state
-        state = state_obj if isinstance(state_obj, ConversationState) else ConversationState()
-
+        """request から ConversationState と current_signals を安全に取り出す（dict 復元対応）。"""
         raw_signals = getattr(request, "current_signals", None)
         if raw_signals is None and isinstance(request, dict):
             raw_signals = request.get("current_signals") or request.get("signals")
         signals = dict(raw_signals) if isinstance(raw_signals, dict) else {}
+
+        state_obj = getattr(request, "conversation_state", None)
+        if state_obj is None and isinstance(request, dict):
+            state_obj = request.get("conversation_state")
+        if state_obj is None:
+            state_obj = signals.get("conversation_state")
+
+        if isinstance(state_obj, ConversationState):
+            state = state_obj
+        elif isinstance(state_obj, dict):
+            state = ConversationState.from_dict(state_obj)
+        else:
+            state = ConversationState()
+
         return state, signals
+
+    @staticmethod
+    def _is_json_export_request(message: str) -> bool:
+        """やり取りを KnowledgeRouter.py 用 JSON に変換する指示かどうかを判定する。"""
+        msg_lower = (message or "").lower()
+        return any(kw in msg_lower for kw in _JSON_EXPORT_KEYWORDS)
 
     def _finalize_text(
         self,
@@ -192,6 +231,12 @@ class ChatHandler(BaseHandler):
         )
 
     async def calculate_score(self, message: str, current_signals: Optional[dict] = None) -> int:
+        if detect_play_mode(message) is not None:
+            return SCORES_PATHS.SCORE_PLAY_MODE
+
+        if detect_blackjack_command(message) is not None:
+            return SCORES_PATHS.SCORE_BLACKJACK_COMMAND
+
         if resolve_workplace_command(message):
             return SCORES_PATHS.SCORE_WORKPLACE_COMMAND
 
@@ -200,6 +245,9 @@ class ChatHandler(BaseHandler):
 
         if is_qr_request(message):
             return SCORES_PATHS.SCORE_QR
+
+        if self._is_json_export_request(message):
+            return _SCORE_JSON_EXPORT
 
         for priority_score, handler in self.sub_handlers:
             if await handler.can_handle(message):
@@ -239,7 +287,8 @@ class ChatHandler(BaseHandler):
                 score = SCORES_PATHS.SCORE_UNKNOWN_SHORT_MSG
             return min(score, SCORES_PATHS.SCORE_UNKNOWN_CAP)
 
-        return 0
+        # reflection 等の未分類インテント時でも Gaghandler への誤爆を防ぐ安全な受け皿スコア
+        return _SCORE_SAFE_FALLBACK
 
     def estimate_size(self, message: str) -> int:
         return SCORES_PATHS.CHAT_ESTIMATE_SIZE
@@ -266,6 +315,101 @@ class ChatHandler(BaseHandler):
     async def handle(self, request: Any) -> Tuple[str, Any]:
         msg = request.message if hasattr(request, KEYS.MESSAGE) else str(request or "")
         state, current_signals = self._resolve_state_and_signals(request)
+
+        play_mode = detect_play_mode(msg)
+        if play_mode is not None:
+            state.add_user_message(content=msg, intent="play_mode", topic=play_mode.mode)
+            availability_error = play_mode_availability_error(
+                state.ai_enabled,
+                self.local_llm is not None,
+            )
+            if availability_error == "ai_mode_required":
+                reply = (
+                    f"/{play_mode.mode} はAIモード専用です。"
+                    "「AIモードにして」と入力してから、もう一度試してください。"
+                )
+                return self._finalize_text(
+                    reply,
+                    "play_mode_unavailable",
+                    state,
+                    current_signals,
+                    extra={
+                        "play_mode": play_mode.mode,
+                        "play_mode_check": {
+                            "ok": False,
+                            "reason": availability_error,
+                        },
+                    },
+                )
+
+            if availability_error == "local_llm_unavailable":
+                reply = "縛りモードを実行できません。LocalLLMEngineが利用できません。"
+                check = {"ok": False, "reason": "local_llm_unavailable"}
+            else:
+                response = await asyncio.to_thread(
+                    self._generate_play_mode_response,
+                    play_mode,
+                    state,
+                    current_signals,
+                )
+                if response is None:
+                    reply = "縛りモードの応答を生成できませんでした。もう一度お試しください。"
+                    check = {"ok": False, "reason": "generation_failed"}
+                else:
+                    check = check_play_mode_response(play_mode.mode, response)
+                    reply = response
+                    if not check["ok"]:
+                        retry_mode = PlayModeMatch(
+                            mode=play_mode.mode,
+                            cleaned_message=play_mode.cleaned_message,
+                            system_instruction=(
+                                play_mode.system_instruction
+                                + "\n前の出力は形式チェックに通りませんでした。条件を守り、"
+                                "説明を付けずにもう一度だけ答えてください。"
+                            ),
+                        )
+                        retry_response = await asyncio.to_thread(
+                            self._generate_play_mode_response,
+                            retry_mode,
+                            state,
+                            current_signals,
+                        )
+                        if retry_response:
+                            response = retry_response
+                            check = check_play_mode_response(play_mode.mode, response)
+                            reply = response
+                        if not check["ok"]:
+                            reply += "\n\n⚠️ 縛りの形式チェックを通過しませんでした。"
+
+            return self._finalize_text(
+                reply,
+                "play_mode",
+                state,
+                current_signals,
+                extra={
+                    "play_mode": play_mode.mode,
+                    "play_mode_check": check,
+                },
+            )
+
+        blackjack_action = detect_blackjack_command(msg)
+        if blackjack_action is not None:
+            reply, blackjack_state = play_blackjack(
+                blackjack_action,
+                current_signals.get("blackjack_state"),
+            )
+            if blackjack_state is None:
+                current_signals.pop("blackjack_state", None)
+            else:
+                current_signals["blackjack_state"] = blackjack_state
+            state.add_user_message(content=msg, intent="blackjack", topic="ゲーム")
+            return self._finalize_text(
+                reply,
+                "blackjack",
+                state,
+                current_signals,
+                extra={"game": "blackjack", "blackjack_state": blackjack_state},
+            )
 
         workplace_command = resolve_workplace_command(msg)
         if workplace_command:
@@ -307,6 +451,16 @@ class ChatHandler(BaseHandler):
             qr_payload = handle_text_url_to_qr(msg)
             if qr_payload:
                 return RESP_TYPES.LINK_NAVIGATOR, qr_payload
+
+        # やり取り -> KnowledgeRouter.py 互換 JSON 生成（Gaghandler への誤爆を防止）
+        if self._is_json_export_request(msg):
+            reply = await asyncio.to_thread(
+                self._export_conversation_to_knowledge_json,
+                msg,
+                state,
+            )
+            state.add_user_message(content=msg, intent="knowledge_json_export", topic=state.current_topic)
+            return self._finalize_text(reply, "knowledge_json_export", state, current_signals)
 
         # サブハンドラー委譲（GisHandler 等）
         for _, handler in self.sub_handlers:
@@ -404,6 +558,182 @@ class ChatHandler(BaseHandler):
         for k, v in world_knowledge.items():
             lines.append(f"### 📌 {k}\n  {v}\n")
         return self._finalize_text("\n".join(lines), "world_knowledge", state, current_signals)
+
+    def _generate_play_mode_response(
+        self,
+        play_mode: PlayModeMatch,
+        state: ConversationState,
+        current_signals: Dict[str, Any],
+    ) -> Optional[str]:
+        analysis = current_signals.get("intent_analysis")
+        if not isinstance(analysis, dict):
+            analysis = {"intent": "play_mode", "play_mode": play_mode.mode}
+        summary = getattr(state, "summary", {})
+        if not isinstance(summary, dict):
+            summary = {}
+
+        return generate_with_local_llm(
+            local_llm=self.local_llm,
+            prompt_builder=None,
+            user_message=play_mode.cleaned_message,
+            analysis=analysis,
+            state=state,
+            summary=summary,
+            knowledge_data=None,
+            debug=self._debug,
+            custom_system_prompt=play_mode.system_instruction,
+            max_tokens=80,
+        )
+
+    # =====================================================================
+    # やり取り -> KnowledgeRouter.py 互換 JSON 変換ヘルパー
+    # =====================================================================
+
+    def _extract_dialogue_source(self, msg: str, state: ConversationState) -> str:
+        """指示文（〜jsonにしてほしい）を除いたやり取り本文を取り出す。なければ直近履歴を使う。"""
+        lines = msg.splitlines()
+        if len(lines) >= 2:
+            first_lower = lines[0].lower()
+            if any(kw in first_lower for kw in _JSON_EXPORT_KEYWORDS):
+                body = "\n".join(lines[1:]).strip()
+                if body:
+                    return body
+
+        # 1行内で「〜jsonにして。質問文 回答文」と繋がっている場合
+        for kw in _JSON_EXPORT_KEYWORDS:
+            idx = msg.lower().find(kw)
+            if idx != -1:
+                after = msg[idx + len(kw) :].lstrip("。．.!！?？:：\n\r\t ")
+                if len(after) >= 20:
+                    return after
+
+        # 本文の貼り付けがなければ ConversationState.history の直近やり取りを使う
+        recent = state.get_recent_messages(limit=4)
+        if recent:
+            return "\n".join(
+                f"{m.get('role', 'user')}: {m.get('content', '')}" for m in recent
+            )
+        return msg.strip()
+
+    def _build_rule_based_knowledge_json(self, dialogue_text: str) -> Dict[str, Any]:
+        """1F（単一ページ）で完結するよう要点を凝縮した決定論的 JSON ビルダー。"""
+        clean_lines = [line.strip() for line in dialogue_text.splitlines() if line.strip()]
+        first_line = clean_lines[0] if clean_lines else "会話ナレッジ"
+
+        quoted = re.findall(r"[「『]([^」』]{2,30})[」』]", dialogue_text)
+        ascii_terms = re.findall(r"\b[A-Za-z][A-Za-z0-9_\-\.]{2,30}\b", dialogue_text)
+        keywords = list(dict.fromkeys([*quoted, *ascii_terms]))[:10]
+
+        if len(keywords) >= 2 and ("(" in first_line or "する" in first_line):
+            topic = f"{keywords[0]} と {keywords[1]} の設定・利用手順"
+        else:
+            topic = first_line[:60]
+
+        steps: List[str] = []
+        notes: List[str] = []
+        i = 0
+        while i < len(clean_lines):
+            line = clean_lines[i]
+            next_line = clean_lines[i + 1] if i + 1 < len(clean_lines) else ""
+
+            if re.match(r"^(\d+[\.．\):：]?|Step\s*\d+)", line, re.IGNORECASE):
+                steps.append(f"{line} {next_line}".strip())
+                i += 2 if next_line else 1
+                continue
+
+            if (
+                len(line) <= 45
+                and "：" not in line
+                and ":" not in line
+                and not line.endswith("。")
+                and next_line
+                and len(next_line) > len(line)
+            ):
+                steps.append(f"【{line}】{next_line}")
+                i += 2
+                continue
+
+            if ("：" in line or ":" in line) and not line.startswith("確認ポイント"):
+                if line.endswith((":", "：")) and next_line:
+                    notes.append(f"{line} {next_line}")
+                    i += 2
+                    continue
+                notes.append(line)
+
+            i += 1
+
+        summary_body = " ".join(clean_lines[1:3])[:180] or first_line
+
+        # 1F完結のため raw_excerpt や created_at を省き、表示に必要なキーだけに絞る
+        return {
+            "topic": topic,
+            "intent": "knowledge_question",
+            "keywords": keywords or [topic],
+            "summary": summary_body,
+            "steps": steps[:6],
+            "notes": notes[:8],
+        }
+    def _try_ollama_knowledge_json(self, dialogue_text: str) -> Optional[Dict[str, Any]]:
+        """環境変数 OLLAMA_URL が疎通可能なら gemma3 で JSON を構造化する。"""
+        ollama_url = os.getenv("OLLAMA_URL", "http://100.85.26.46:11434").rstrip("/")
+        model = os.getenv("OLLAMA_MODEL", "gemma3")
+        prompt = (
+            "以下のやり取りを KnowledgeRouter.py 用の知識JSON（1オブジェクト）に変換してください。"
+            "コードブロックや説明文は一切出さず、純粋なJSONのみを出力してください。\n"
+            '必須キー: "topic", "category", "intent", "keywords"(配列), "summary", "steps"(配列), "notes"(配列)\n\n'
+            f"【やり取り】\n{dialogue_text[:4000]}"
+        )
+        payload = json.dumps(
+            {"model": model, "prompt": prompt, "stream": False, "format": "json"},
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+        try:
+            req = Request(
+                f"{ollama_url}/api/generate",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            raw_json = (data.get("response") or "").strip()
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict) and parsed.get("topic"):
+                return parsed
+        except Exception as exc:
+            self._debug(f"[JSON Export Ollama Fallback] {exc}")
+        return None
+
+    def _export_conversation_to_knowledge_json(
+        self, msg: str, state: ConversationState
+    ) -> str:
+        dialogue_text = self._extract_dialogue_source(msg, state)
+        llm_json = self._try_ollama_knowledge_json(dialogue_text)
+        source_label = "Ollama (gemma3)" if llm_json else "Rule-Based Parser (Offline Safe)"
+        knowledge_obj = llm_json or self._build_rule_based_knowledge_json(dialogue_text)
+
+        saved_rel = ""
+        try:
+            export_dir = Path(self.knowledge_dir) / "exported_chats"
+            export_dir.mkdir(parents=True, exist_ok=True)
+            filename = f"chat_knowledge_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+            out_path = export_dir / filename
+            out_path.write_text(
+                json.dumps(knowledge_obj, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            saved_rel = f"\n💾 保存先: `{out_path}`"
+            if hasattr(self.knowledge_manager, "reload"):
+                self.knowledge_manager.reload()
+        except Exception as exc:
+            self._debug(f"[JSON Save Warning] {exc}")
+
+        formatted = json.dumps(knowledge_obj, ensure_ascii=False, indent=2)
+        return (
+            f"📦 **`KnowledgeRouter.py` 用 JSON を生成しました**（生成方式: `{source_label}`）{saved_rel}\n\n"
+            f"```json\n{formatted}\n```"
+        )
 
     def _execute_lab_command(self, msg: str, knowledge_map: Dict[str, Any]) -> Dict[str, Any]:
         sim_json = next(

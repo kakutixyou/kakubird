@@ -24,6 +24,7 @@ import logging
 from typing import Any, Callable, Dict, List, Optional
 
 from api.services.conversation.ConversationState import ConversationState
+
 logger = logging.getLogger(__name__)
 
 DebugCallback = Optional[Callable[[str], None]]
@@ -47,7 +48,7 @@ def _extract_generated_text(result: Any) -> Optional[str]:
     対応:
         - str
         - success / text 属性を持つ結果オブジェクト
-        - dict (text / content / response キー)
+        - dict (text / content / response / message キー、およびネストした message.content)
     """
     if result is None:
         return None
@@ -59,10 +60,15 @@ def _extract_generated_text(result: Any) -> Optional[str]:
     if isinstance(result, dict):
         if result.get("success") is False:
             return None
-        for key in ("text", "content", "response", " message"):
+        # NOTE: 元コードの " message"（先頭スペース混入）を修正し、ネスト辞書にも対応
+        for key in ("text", "content", "response", "message", " message"):
             val = result.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
+            if isinstance(val, dict):
+                nested = val.get("content") or val.get("text")
+                if isinstance(nested, str) and nested.strip():
+                    return nested.strip()
         return None
 
     # GenerationResultなど、successを持つ戻り値を検証する。
@@ -71,17 +77,12 @@ def _extract_generated_text(result: Any) -> Optional[str]:
     if success is False:
         return None
 
-    generated_text = getattr(result, "text", None)
+    for attr in ("text", "content", "response"):
+        generated_text = getattr(result, attr, None)
+        if isinstance(generated_text, str) and generated_text.strip():
+            return generated_text.strip()
 
-    if not isinstance(generated_text, str):
-        return None
-
-    generated_text = generated_text.strip()
-
-    if not generated_text:
-        return None
-
-    return generated_text
+    return None
 
 
 def _set_state_error(
@@ -120,6 +121,7 @@ def _build_chat_messages(
     専門Handlerから custom_system_prompt が指定されている場合は、
     雑談用プロンプトと混ざらないよう直接 messages リストを構築して chat() に渡す。
     """
+
     if custom_system_prompt:
         return [
             {"role": "system", "content": custom_system_prompt.strip()},
@@ -152,6 +154,68 @@ def _build_chat_messages(
     return messages
 
 
+def _build_legacy_prompt_fallback(
+    *,
+    prompt_builder: Any,
+    messages: Optional[Any],
+    user_message: str,
+    analysis: Dict[str, Any],
+    state: ConversationState,
+    summary: Dict[str, Any],
+    knowledge_data: Optional[List[Any]],
+    custom_system_prompt: Optional[str] = None,
+    debug: DebugCallback = None,
+) -> Optional[str]:
+    """
+    chat() が失敗または空を返した際、generate(prompt) に渡す文字列プロンプトを安全に構築する。
+    `custom_system_prompt` が None の時でも `prompt` 未定義 (UnboundLocalError) にならないようにする。
+    """
+    if custom_system_prompt:
+        return f"{custom_system_prompt.strip()}\n\n{user_message.strip()}"
+
+    # 1. PromptBuilder に build_legacy_prompt / build_prompt があれば優先利用
+    if prompt_builder is not None:
+        for method_name in ("build_legacy_prompt", "build_prompt"):
+            builder_fn = getattr(prompt_builder, method_name, None)
+            if not callable(builder_fn):
+                continue
+            try:
+                built = builder_fn(
+                    user_message=user_message,
+                    state=state,
+                    analysis=analysis,
+                    summary=summary,
+                    knowledge_data=list(knowledge_data or []),
+                )
+                if isinstance(built, str) and built.strip():
+                    return built.strip()
+            except TypeError:
+                try:
+                    built = builder_fn(user_message)
+                    if isinstance(built, str) and built.strip():
+                        return built.strip()
+                except Exception as exc:
+                    _debug(debug, f"PromptBuilder.{method_name}() failed: {exc}")
+            except Exception as exc:
+                _debug(debug, f"PromptBuilder.{method_name}() failed: {exc}")
+
+    # 2. 既に build_chat_messages で messages リストが作られていればテキストに直列化
+    if isinstance(messages, list) and messages:
+        lines: List[str] = []
+        for item in messages:
+            if isinstance(item, dict):
+                role = str(item.get("role", "user")).strip()
+                content = str(item.get("content", "")).strip()
+                if content:
+                    lines.append(f"[{role}]\n{content}")
+            elif isinstance(item, str) and item.strip():
+                lines.append(item.strip())
+        if lines:
+            return "\n\n".join(lines)
+
+    # 3. 最終フォールバック: ユーザー発話単体
+    return user_message.strip() if isinstance(user_message, str) else None
+
 def _try_chat(
     *,
     local_llm: Any,
@@ -167,6 +231,17 @@ def _try_chat(
         _debug(debug, "LocalLLMEngine.chat() is unavailable.")
         return None
 
+    # ★★★ ここからログ追加 ★★★
+    print("\n" + "="*50)
+    print("🚀 [LLM Bridge Debug] model.chat() に渡すメッセージ:")
+    import json
+    try:
+        print(json.dumps(messages, ensure_ascii=False, indent=2))
+    except:
+        print(messages)
+    print("="*50 + "\n")
+    # ★★★ ここまで ★★★
+
     try:
         result = chat(
             messages,
@@ -174,8 +249,13 @@ def _try_chat(
             max_tokens=max_tokens,
         )
 
-        generated_text = _extract_generated_text(result)
+        # ★★★ ここから生ログ追加 ★★★
+        print("\n" + "="*50)
+        print(f"📦 [LLM Bridge Debug] model.chat() からの生出力:\n{result}")
+        print("="*50 + "\n")
+        # ★★★ ここまで ★★★
 
+        generated_text = _extract_generated_text(result)
         if generated_text is None:
             _debug(
                 debug,
@@ -203,7 +283,6 @@ def _try_chat(
 
         return None
 
-
 def _try_generate(
     *,
     local_llm: Any,
@@ -219,8 +298,20 @@ def _try_generate(
         _debug(debug, "LocalLLMEngine.generate() is unavailable.")
         return None
 
+    # ★★★ ここからログ追加 ★★★
+    print("\n" + "="*50)
+    print(f"🚀 [LLM Bridge Debug] model.generate() に渡すプロンプト:\n{prompt}")
+    print("="*50 + "\n")
+    # ★★★ ここまで ★★★
+
     try:
         result = generate(prompt)
+
+        # ★★★ ここから生ログ追加 ★★★
+        print("\n" + "="*50)
+        print(f"📦 [LLM Bridge Debug] model.generate() からの生出力:\n{result}")
+        print("="*50 + "\n")
+        # ★★★ ここまで ★★★
 
         generated_text = _extract_generated_text(result)
 
@@ -278,7 +369,11 @@ def generate_with_local_llm(
     # --------------------------------------------------------
     # 1. 入力・利用条件の確認
     # --------------------------------------------------------
-
+    # --- Mini-GPT 実験コマンド (/minigpt ...) ---
+    if isinstance(user_message, str) and user_message.strip().startswith("/minigpt"):
+        from api.services.handlers.ChatHandler.mini_gpt_bridge import run_mini_gpt_from_chat
+        clean_msg = user_message.strip()[len("/minigpt"):].strip() or "Aと3000回言って"
+        return run_mini_gpt_from_chat(clean_msg)
     if not getattr(state, "ai_enabled", False):
         _debug(debug, "AI generation skipped: AI is disabled.")
         return None
@@ -343,13 +438,20 @@ def generate_with_local_llm(
         )
 
     # --------------------------------------------------------
-    # 3. フォールバック用プロンプトを構築
+    # 3. フォールバック用プロンプトを構築（UnboundLocalError 防止）
     # --------------------------------------------------------
 
-    if custom_system_prompt:
-        # 専門Handlerの場合は、雑談用の build_legacy_prompt で汚染せず結合する
-        prompt = f"{custom_system_prompt.strip()}\n\n{user_message.strip()}"
-    
+    prompt: Optional[str] = _build_legacy_prompt_fallback(
+        prompt_builder=prompt_builder,
+        messages=messages,
+        user_message=user_message,
+        analysis=analysis,
+        state=state,
+        summary=summary,
+        knowledge_data=knowledge_data,
+        custom_system_prompt=custom_system_prompt,
+        debug=debug,
+    )
 
     if not isinstance(prompt, str) or not prompt.strip():
         _debug(debug, "Legacy prompt is empty or invalid.")

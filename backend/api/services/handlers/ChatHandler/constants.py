@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import FrozenSet, Tuple
+
 HANDLER_NAME = "ChatHandler"
 
 CHATBOT_MODE = "chatbot"
@@ -116,4 +119,153 @@ CHAT_MODES = frozenset({
 
 MODE_CHANGE_INTENTS = frozenset({
     "ai_mode_enable", "chatbot_mode_enable", "mode_change",
+})
+
+
+@dataclass(frozen=True)
+class ResponseTypeIds:
+    TEXT: str = "text"
+    PROMPT: str = "prompt"
+    LINK_NAVIGATOR: str = "link_navigator"
+    MALWARE_DEFENSE: str = "malware_defense"
+    MULTI_SELECT: str = "multi_select"
+    GITHUB_SEARCH: str = "github_search"
+    IMAGE: str = "image"
+    VSCODE: str = "vscode"
+    VIDEO_CURATOR: str = "video_curator"
+    TO_MODEL_STUDIO: str = "to_model_studio"
+    EXPERIENCE_MEMO: str = "experience_memo"
+    MATH: str = "math"
+    GIS_STUDIO: str = "gis_studio"
+    ROUTE_ADVISOR: str = "route_advisor"
+    ROUTE_STUDY_DASHBOARD: str = "route_study_dashboard"
+    TEST_RUNNER: str = "test_runner"
+    UI_CODE: str = "ui_code"
+    PROJECT_BUILD: str = "project_build"
+    FOLDER_STRUCTURE: str = "folder_structure"
+    STRUCTURE_DIFF: str = "structure_diff"
+    RECONSTRUCTION_PLAN: str = "reconstruction_plan"
+    SIXYUMIRATION: str = "sixyumiration"
+
+
+@dataclass(frozen=True)
+class ModeAndIntentIds:
+    MODE_SELF_DEFENSE: str = "self_defense"
+    MODE_SYSTEM_INQUIRY: str = "system_inquiry"
+    MODE_UNKNOWN: str = "unknown"
+    INTENT_KNOWLEDGE_QUESTION: str = "knowledge_question"
+    MODE_TRACEBACK_REPAIR: str = "traceback_repair"
+    MODE_CODE_ANALYSIS: str = "code_analysis"
+    MODE_APP_DEVELOPMENT: str = "app_development"
+    MODE_TASK_BUILD: str = "task_build"
+    MODE_WRITE_WORKSPACE: str = "write_workspace"
+    MODE_VSCODE_ACTION: str = "vscode_action"
+    MODE_PARTIAL_PATCH: str = "partial_patch"
+    MODE_LAUNCH: str = "launch"
+    SIGNAL_MODE_VSCODE: str = "vscode"
+    SIGNAL_MODE_VSCODE_ASSISTANT: str = "vscode_assistant"
+    ANALYSIS_MODE_VSCODE_TOOL: str = "vscode_tool"
+    ANALYSIS_MODE_VSCODE_TASK: str = "vscode_task"
+    VSCODE_ACTION_ROLLBACK: str = "vscode_rollback"
+    VIDEO_QUERY_TEACH: str = "teach"
+    VIDEO_QUERY_RUN: str = "run"
+    VIDEO_QUERY_MORE: str = "more"
+
+
+@dataclass(frozen=True)
+class CommandAndTriggerIds:
+    CMD_MINIGPT: str = "/minigpt"
+    CMD_MINIGPT_RECOVER: str = "/minigpt_recover"
+    DEFAULT_MINIGPT_PROMPT: str = "Aと3000回言って"
+    DEFAULT_MINIGPT_FOLLOWUP: str = "推論のコツは？"
+    URL_SCHEMES: Tuple[str, ...] = ("http://", "https://")
+    QR_KEYWORDS: Tuple[str, ...] = ("qr", "ｑｒ")
+    QR_FILL_COLOR: str = "#0f172a"
+    QR_BACK_COLOR: str = "#ffffff"
+    QR_ENGINE_OFFLINE: str = "qrcode_offline"
+    QR_ENGINE_UNAVAILABLE: str = "unavailable"
+    VIDEO_KEYWORD: str = "動画"
+
+
+@dataclass(frozen=True)
+class ScoreAndPathIds:
+    SOURCE_CHAT_HANDLER: str = "ChatHandler"
+    DEFENSE_DEFAULT_ROLE: str = "analyst"
+    DEFENSE_DEFAULT_NETWORK: str = "Host-Only"
+    SCORE_MINIGPT: int = 120
+    SCORE_PLAY_MODE: int = 119
+    SCORE_BLACKJACK_COMMAND: int = 118
+    SCORE_WORKPLACE_COMMAND: int = 115
+    SCORE_QR: int = 110
+    SCORE_GIS_HANDLER: int = 105
+    SCORE_HIGH_RULE: int = 100
+    SCORE_DEFAULT_SYSTEM_INQUIRY: int = 80
+    SCORE_DEFAULT_KNOWLEDGE: int = 75
+    SCORE_UNKNOWN_ACTIVE_CTX: int = 45
+    SCORE_UNKNOWN_DEFAULT: int = 60
+    SCORE_UNKNOWN_SHORT_MSG: int = 70
+    SCORE_UNKNOWN_CAP: int = 85
+    CHAT_ESTIMATE_SIZE: int = 500
+    CHAT_KNOWLEDGE_REL_PARTS: Tuple[str, ...] = ("plugins", "project_builder", "knowledge")
+    VIDEO_CLAIM_DIR: str = "Video/Claim"
+
+
+@dataclass(frozen=True)
+class PayloadKeyIds:
+    TYPE: str = "type"
+    RESPONSE_TYPE: str = "response_type"
+    MODE: str = "mode"
+    INTENT: str = "intent"
+    SIGNALS: str = "signals"
+    SCORE: str = "score"
+    INTENT_SCORE: str = "intent_score"
+    ACTIVE_CONTEXT: str = "active_context"
+    MESSAGE: str = "message"
+    BLOCKS: str = "blocks"
+    DATA: str = "data"
+    SOURCE: str = "source"
+    TITLE: str = "title"
+    WORLD_KNOWLEDGE: str = "world_knowledge"
+    SIMULATION_STEPS: str = "simulation_steps"
+    SIMULATION_STATE: str = "simulation_state"
+    CURRENT_STEP: str = "current_step"
+    INSTALLED_PACKAGES: str = "installed_packages"
+    NETWORK_MODE: str = "network_mode"
+    SUMMARY: str = "summary"
+    C2_IPS: str = "c2_ips"
+    MITIGATION_RULES: str = "mitigation_rules"
+    LAB_STATE: str = "lab_state"
+    URL: str = "url"
+    URLS: str = "urls"
+    HOST: str = "host"
+    QR_DATA_URL: str = "qr_data_url"
+    QR_ENGINE: str = "qr_engine"
+    ITEMS: str = "items"
+
+
+RESP_TYPES = ResponseTypeIds()
+MODES = ModeAndIntentIds()
+CMDS = CommandAndTriggerIds()
+SCORES_PATHS = ScoreAndPathIds()
+KEYS = PayloadKeyIds()
+
+PASSTHROUGH_WIDGET_TYPES: FrozenSet[str] = frozenset({
+    RESP_TYPES.MALWARE_DEFENSE,
+    RESP_TYPES.LINK_NAVIGATOR,
+    RESP_TYPES.VIDEO_CURATOR,
+    RESP_TYPES.TO_MODEL_STUDIO,
+    RESP_TYPES.EXPERIENCE_MEMO,
+    RESP_TYPES.GITHUB_SEARCH,
+    RESP_TYPES.VSCODE,
+    RESP_TYPES.MATH,
+    RESP_TYPES.IMAGE,
+    RESP_TYPES.GIS_STUDIO,
+    RESP_TYPES.ROUTE_ADVISOR,
+    RESP_TYPES.ROUTE_STUDY_DASHBOARD,
+    RESP_TYPES.TEST_RUNNER,
+    RESP_TYPES.PROJECT_BUILD,
+    RESP_TYPES.FOLDER_STRUCTURE,
+    RESP_TYPES.STRUCTURE_DIFF,
+    RESP_TYPES.RECONSTRUCTION_PLAN,
+    RESP_TYPES.SIXYUMIRATION,
 })

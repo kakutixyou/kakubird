@@ -211,7 +211,7 @@ def build_default_handlers(
 
     handlers.extend(
         [
-            ChatHandler(),
+            ChatHandler(local_llm=shared_llm),
             GagHandler(),
             LineFormatHandler(),
             HTMLHandler(),

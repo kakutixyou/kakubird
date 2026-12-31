@@ -1,0 +1,17 @@
+線引きがあります。
+
+AI に任せる：意図が曖昧な相談、議論の深掘り、コードや JSON 案の生成
+
+チャットボットに任せる：挨拶・定型案内・状態確認・検索などの軽い処理、および「実行そのもの」（ファイル書き込み、DB 更新、外部 API 送信、バックアップ等）
+
+Chatbot アプリ（LLM コードを持たない）
+
+入力 → IntentInspector / ルール（本に書いてある対話フローやステート遷移）→ 知識ありなら compose_response、なければ ChatbotResponder（compose_chatbot_fallback）→ 共通レスポンスを返す。
+
+外部連携（searcher.py、QR 等）はここに集約し、next_actions でボタン選択肢を返すようにすると本の内容とも Botpress 風の体験とも相性が良いです。
+
+AI アプリ（ConversationService + LLM）
+
+入力 → 知識検索＋self._generate（try/except 保護）→ 成功なら source: "ai+knowledge"。
+
+失敗時は、中にルール整形コードを複製せず fallback_used: True と検索結果 ID を返す（または Chatbot 側のルール整形エンドポイントを呼ぶ）だけにする。

@@ -1,30 +1,48 @@
-
 # api/services/handlers/ChatHandler/optional_deps.py
 # -*- coding: utf-8 -*-
 """
 任意依存（LocalLLM / PromptBuilder / ProjectBuildService）の読み込み。
 
 方針:
-1. 現在の実フォルダー構成に合う import パスを優先する。
-2. 旧構成の import パスも互換性のために試す。
-3. 依存関係が見つからない場合は warning を出し、None を返す。
-4. import 中の例外も記録し、原因を追跡しやすくする。
-5. クラスの読み込みと、LLMモデルのロードを分離する。
-6. ChatPromptBuilder / PromptBuilder の両方のクラス名に対応する。
-
-注意:
-- このファイルは LocalLLMEngine のクラスを読み込むだけ。
-- GGUFモデルの実際のロードは LocalLLMEngine 側に任せる。
-- import パスは実際のプロジェクト構成に応じて調整する。
+1. 自作モデル (to_model.adapters.local_model_adapter.LocalModelAdapter) を最優先で読み込む。
+2. to-model-app/src に自動で sys.path を通し、環境差による ImportError を防ぐ。
+3. 従来の GGUF / 旧構成の import パスもフォールバックとして維持する。
+4. 依存関係が見つからない場合は warning を出し、None を返す。
+5. ChatPromptBuilder / PromptBuilder の両方のクラス名に対応する。
 """
 
 from __future__ import annotations
 
 import importlib
 import logging
+import sys
+from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
 logger = logging.getLogger(__name__)
+
+
+# ============================================================
+# Auto-discover to-model-app/src in sys.path
+# ============================================================
+
+def _ensure_to_model_src_on_path() -> None:
+    """
+    プロジェクトルート配下の `to-model-app/src` を自動検出し、
+    sys.path に追加して `import to_model` を確実に成功させる。
+    """
+    current = Path(__file__).resolve()
+    for parent in current.parents:
+        candidate = parent / "to-model-app" / "src"
+        if candidate.is_dir():
+            candidate_str = str(candidate)
+            if candidate_str not in sys.path:
+                sys.path.insert(0, candidate_str)
+                logger.debug("Added to-model-app/src to sys.path: %s", candidate_str)
+            break
+
+
+_ensure_to_model_src_on_path()
 
 
 # ============================================================
@@ -37,15 +55,6 @@ def import_optional(
 ) -> Optional[Any]:
     """
     複数の候補パスから属性を読み込む。
-
-    Args:
-        module_paths:
-            import を試すモジュールパスの候補。
-        attr:
-            モジュールから取得するクラス名・関数名。
-
-    Returns:
-        読み込んだ属性。すべて失敗した場合は None。
     """
     errors: list[str] = []
 
@@ -53,7 +62,6 @@ def import_optional(
         try:
             module = importlib.import_module(module_path)
         except Exception as exc:
-            # モジュール内部の依存関係エラーなども記録する。
             errors.append(
                 f"{module_path}: "
                 f"{type(exc).__name__}: {exc}"
@@ -69,11 +77,12 @@ def import_optional(
             )
             continue
 
-        logger.debug(
-            "Optional dependency loaded: %s.%s",
+        logger.info(
+            "✅ Optional dependency loaded: %s.%s",
             module_path,
             attr,
         )
+        print(f"✅ [optional_deps] Loaded: {module_path}.{attr}", flush=True)
         return value
 
     logger.warning(
@@ -90,9 +99,6 @@ def import_optional_attrs(
 ) -> Optional[Any]:
     """
     モジュール候補と属性名候補を組み合わせて読み込む。
-
-    例えば、ChatPromptBuilder.py 内のクラス名が
-    PromptBuilder または ChatPromptBuilder のどちらでも対応する。
     """
     errors: list[str] = []
 
@@ -112,11 +118,12 @@ def import_optional_attrs(
             except AttributeError:
                 continue
 
-            logger.debug(
-                "Optional dependency loaded: %s.%s",
+            logger.info(
+                "✅ Optional dependency loaded: %s.%s",
                 module_path,
                 attr,
             )
+            print(f"✅ [optional_deps] Loaded: {module_path}.{attr}", flush=True)
             return value
 
         errors.append(
@@ -133,19 +140,25 @@ def import_optional_attrs(
 
 
 # ============================================================
-# LocalLLMEngine
+# LocalLLMEngine (自作モデル to_model を最優先)
 # ============================================================
 
-LocalLLMEngine = import_optional(
+LocalLLMEngine = import_optional_attrs(
     (
-        # 現在の実ファイル配置を優先
+        # 1. 自作モデルアダプター (to-model-app) を最優先！
+        "to_model.adapters.local_model_adapter",
+
+        # 2. 現在の実ファイル配置（GGUF等へのフォールバック）
         "api.services.llm.LocalLLMEngine",
 
-        # 旧構成・移動後の構成との互換性
+        # 3. 旧構成・移動後の構成との互換性
         "api.services.project_generation.llm.LocalLLMEngine",
         "project_generation.llm.LocalLLMEngine",
     ),
-    "LocalLLMEngine",
+    (
+        "LocalModelAdapter",
+        "LocalLLMEngine",
+    ),
 )
 
 
@@ -191,10 +204,6 @@ ProjectBuildService = import_optional(
 def get_optional_deps_status() -> dict[str, bool]:
     """
     任意依存がクラス・関数として読み込めたかを確認する。
-
-    注意:
-        True は import に成功したことを意味する。
-        GGUFモデルが存在するか、実際に推論できるかまでは保証しない。
     """
     return {
         "LocalLLMEngine": LocalLLMEngine is not None,

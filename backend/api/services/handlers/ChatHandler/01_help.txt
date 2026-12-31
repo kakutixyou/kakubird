@@ -1,0 +1,1 @@
+explanation_formatter.py 画面の表示形式の設定をしている想定
