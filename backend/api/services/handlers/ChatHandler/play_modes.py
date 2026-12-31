@@ -130,6 +130,397 @@ _BLACKJACK_COMMAND_PATTERN = re.compile(
     r"^\s*/(?:blackjack|bj)(?:\s+(start|hit|stand|quit|help))?\s*$",
     re.IGNORECASE,
 )
+_SUGOROKU_COMMAND_PATTERN = re.compile(
+    r"^\s*(/sugoroku|／sugoroku|/人生ゲーム|／人生ゲーム)"
+    r"(?:\s+([\s\S]*))?\s*$",
+    re.IGNORECASE,
+)
+_JANKEN_INPUTS = {
+    "グー": "グー",
+    "ぐー": "グー",
+    "rock": "グー",
+    "チョキ": "チョキ",
+    "ちょき": "チョキ",
+    "scissors": "チョキ",
+    "パー": "パー",
+    "ぱー": "パー",
+    "paper": "パー",
+}
+_JANKEN_WINS = {
+    ("グー", "チョキ"),
+    ("チョキ", "パー"),
+    ("パー", "グー"),
+}
+SUGOROKU_GOAL = 20
+SUGOROKU_START_MONEY = 3000
+SUGOROKU_ITEM_PRICE = 3000
+SUGOROKU_LIFE_ITEM = "コーカサスオオカブト"
+
+
+def detect_sugoroku_command(
+    message: str,
+    *,
+    active_game: bool = False,
+) -> Optional[Tuple[str, str]]:
+    """Parse explicit sugoroku commands; allow short moves only during a game."""
+    match = _SUGOROKU_COMMAND_PATTERN.match(message or "")
+    if match:
+        argument = (match.group(2) or "").strip()
+        if not argument:
+            return "start", ""
+
+        normalized = argument.casefold()
+        if normalized in {"start", "はじめる", "始める"}:
+            return "start", ""
+        if normalized in {"life", "人生ゲーム"}:
+            return "start_life", ""
+        if normalized in {"roll", "dice", "サイコロ", "振る", "すすむ", "進む"}:
+            return "roll", ""
+        if normalized in {"buy", "買う", "購入"}:
+            return "buy", ""
+        if normalized in {"pass", "skip", "買わない", "見送る", "パス"}:
+            return "pass", ""
+        if normalized in {"quit", "終了", "やめる"}:
+            return "quit", ""
+        if normalized in {"help", "ヘルプ", "遊び方"}:
+            return "help", ""
+
+        janken_match = re.fullmatch(
+            r"(?:janken|じゃんけん)\s*(?:で)?\s*(グー|ぐー|チョキ|ちょき|パー|ぱー|rock|scissors|paper)",
+            argument,
+            re.IGNORECASE,
+        )
+        if janken_match:
+            return "janken", _JANKEN_INPUTS[janken_match.group(1).casefold()]
+
+        return "start", argument
+
+    if not active_game:
+        return None
+
+    stripped = (message or "").strip()
+    normalized = stripped.casefold()
+    if normalized in {"終了", "やめる", "quit"}:
+        return "quit", ""
+    if normalized in {"サイコロ", "振る", "進む", "roll", "dice"}:
+        return "roll", ""
+    if normalized in {"買う", "購入", "buy"}:
+        return "buy", ""
+    if normalized in {"買わない", "見送る", "パス", "skip", "pass"}:
+        return "pass", ""
+    janken_match = re.fullmatch(
+        r"(?:じゃんけん\s*)?(グー|ぐー|チョキ|ちょき|パー|ぱー|rock|scissors|paper)",
+        stripped,
+        re.IGNORECASE,
+    )
+    if janken_match:
+        return "janken", _JANKEN_INPUTS[janken_match.group(1).casefold()]
+    return None
+
+
+def _normalize_theme(theme: str) -> str:
+    text = re.sub(r"\s+", " ", (theme or "").strip())
+    if not text:
+        return "おたのしみ"
+    aliases = {
+        "スパゲティ": "スパゲッティ",
+        "すぱげてぃ": "スパゲッティ",
+        "spaghetti": "スパゲッティ",
+        "カブトムシ": SUGOROKU_LIFE_ITEM,
+    }
+    return aliases.get(text.casefold(), aliases.get(text, text))[:32]
+
+
+def _sugoroku_item(theme: str, life_mode: bool) -> str:
+    if life_mode:
+        return SUGOROKU_LIFE_ITEM
+    return f"{theme}のゴールパス"
+
+
+def _new_sugoroku_state(theme: str, *, life_mode: bool = False) -> BlackjackState:
+    normalized_theme = _normalize_theme(theme)
+    item = _sugoroku_item(normalized_theme, life_mode)
+    first_space = (
+        "3000ドルをゲット！" if life_mode
+        else f"{normalized_theme}の冒険資金3000ドルをゲット！"
+    )
+    board = [
+        first_space,
+        f"{SUGOROKU_ITEM_PRICE}ドルで「{item}」を買える",
+        f"「{item}」を持っていればゴールへワープ",
+        "隣の人とじゃんけん（勝ち:+3マス / 負け:-3マス）",
+        f"{normalized_theme}の景色を楽しむ",
+        "ひと休み。ここでは何も起きない",
+        "追い風！10マス進む",
+        f"{normalized_theme}の屋台で臨時収入1000ドル",
+        "道に迷った。3マス戻る",
+        "隣の人とじゃんけん（勝ち:+3マス / 負け:-3マス）",
+        f"{normalized_theme}の仲間から応援ボーナス500ドル",
+        "ゆっくり進もう。ここでは何も起きない",
+        "ぬかるみで3マス戻る",
+        f"{normalized_theme}のラッキースポット。2マス進む",
+        "隣の人とじゃんけん（勝ち:+3マス / 負け:-3マス）",
+        "ここまで来た自分に拍手。何も起きない",
+        f"{normalized_theme}の宝箱から1000ドルゲット",
+        "あと少し！2マス進む",
+        "ゴール目前。深呼吸して進もう",
+        "ゴール！おめでとう！",
+    ]
+    return {
+        "version": 1,
+        "status": "playing",
+        "theme": normalized_theme,
+        "life_mode": life_mode,
+        "item": item,
+        "position": 1,
+        "money": SUGOROKU_START_MONEY,
+        "inventory": [],
+        "board": board,
+        "pending": None,
+        "turns": 0,
+    }
+
+
+def _valid_sugoroku_state(state: Any) -> bool:
+    if not isinstance(state, dict) or state.get("version") != 1:
+        return False
+    if state.get("status") != "playing":
+        return False
+    if not isinstance(state.get("theme"), str) or not isinstance(state.get("item"), str):
+        return False
+    if not isinstance(state.get("board"), list) or len(state["board"]) != SUGOROKU_GOAL:
+        return False
+    if not isinstance(state.get("inventory"), list):
+        return False
+    try:
+        position = int(state["position"])
+        money = int(state["money"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    pending = state.get("pending")
+    return (
+        1 <= position <= SUGOROKU_GOAL
+        and money >= 0
+        and pending in (None, "shop", "janken")
+        and (pending != "shop" or position == 2)
+        and (pending != "janken" or position in (4, 5, 10, 15))
+    )
+
+
+def _sugoroku_board_line(state: BlackjackState) -> str:
+    position = int(state["position"])
+    start = max(1, position - 2)
+    end = min(SUGOROKU_GOAL, position + 2)
+    tiles = []
+    for space in range(start, end + 1):
+        marker = "▶" if space == position else " "
+        tiles.append(f"{marker}{space}:{state['board'][space - 1]}")
+    return " | ".join(tiles)
+
+
+def _sugoroku_status(state: BlackjackState, note: str = "") -> str:
+    inventory = "、".join(state["inventory"]) if state["inventory"] else "なし"
+    lines = [
+        f"テーマ: {state['theme']} / {state['position']}/{SUGOROKU_GOAL}マス",
+        f"所持金: {state['money']}ドル / 持ち物: {inventory}",
+        _sugoroku_board_line(state),
+    ]
+    if note:
+        lines.insert(0, note)
+    if state["pending"] == "shop":
+        lines.append(
+            f"「{state['item']}」を{SUGOROKU_ITEM_PRICE}ドルで買いますか？"
+            " /sugoroku buy または /sugoroku pass"
+        )
+    elif state["pending"] == "janken":
+        lines.append(
+            "隣の人とじゃんけん！ /sugoroku janken グー・チョキ・パー"
+        )
+    else:
+        lines.append("サイコロを振るには /sugoroku roll")
+    return "\n".join(lines)
+
+
+def _complete_sugoroku(state: BlackjackState, note: str) -> Tuple[str, None]:
+    return (
+        f"{note}\nゴール！テーマ「{state['theme']}」のすごろくをクリアしました！"
+        f"\n所持金: {state['money']}ドル / 持ち物: "
+        f"{'、'.join(state['inventory']) if state['inventory'] else 'なし'}"
+        "\nもう一度遊ぶには /sugoroku または /sugoroku life と入力してください。",
+        None,
+    )
+
+
+def _add_sugoroku_note(previous: str, event: str) -> str:
+    return f"{previous} {event}".strip()
+
+
+def _enter_sugoroku_square(state: BlackjackState, note: str = "") -> Tuple[str, Optional[BlackjackState]]:
+    """Resolve automatic square effects and stop for interactive choices."""
+    for _ in range(5):
+        position = int(state["position"])
+        if position >= SUGOROKU_GOAL:
+            return _complete_sugoroku(state, note)
+
+        if position == 2 and state["item"] not in state["inventory"]:
+            state["pending"] = "shop"
+            return _sugoroku_status(state, note), state
+
+        if position == 3:
+            if state["item"] in state["inventory"]:
+                state["position"] = SUGOROKU_GOAL
+                note = _add_sugoroku_note(
+                    note,
+                    f"マス3の効果！「{state['item']}」を使ってゴールへ飛びます。",
+                )
+                continue
+            note = _add_sugoroku_note(
+                note,
+                "マス3: ゴールパスを持っていないので、そのまま進みます。",
+            )
+            return _sugoroku_status(state, note), state
+
+        if position in (4, 5, 10, 15):
+            state["pending"] = "janken"
+            note = _add_sugoroku_note(note, "隣の人がじゃんけんを待っています。")
+            return _sugoroku_status(state, note), state
+
+        if position == 7:
+            state["position"] = min(SUGOROKU_GOAL, position + 10)
+            note = _add_sugoroku_note(note, "マス7の追い風！10マス進みます。")
+            continue
+
+        if position == 8:
+            state["money"] += 1000
+            note = _add_sugoroku_note(
+                note,
+                f"マス8: {state['theme']}の屋台で1000ドル獲得！",
+            )
+        elif position == 9 or position == 13:
+            state["position"] = max(1, position - 3)
+            note = _add_sugoroku_note(
+                note,
+                f"マス{position}の効果で3マス戻ります。",
+            )
+            continue
+        elif position == 11:
+            state["money"] += 500
+            note = _add_sugoroku_note(
+                note,
+                f"マス11: {state['theme']}の仲間から500ドル獲得！",
+            )
+        elif position == 14 or position == 18:
+            state["position"] = min(SUGOROKU_GOAL, position + 2)
+            note = _add_sugoroku_note(
+                note,
+                f"マス{position}の効果で2マス進みます。",
+            )
+            continue
+        elif position == 17:
+            state["money"] += 1000
+            note = _add_sugoroku_note(
+                note,
+                f"マス17: {state['theme']}の宝箱から1000ドル獲得！",
+            )
+
+        return _sugoroku_status(state, note), state
+
+    return _sugoroku_status(state, note or "イベントが続いたため、ここでいったん止まりました。"), state
+
+
+def play_sugoroku(
+    action: str,
+    argument: str = "",
+    state: Any = None,
+    *,
+    dice_roll: Optional[int] = None,
+    opponent_choice: Optional[str] = None,
+) -> Tuple[str, Optional[BlackjackState]]:
+    """Advance a theme-based sugoroku game and return serializable state."""
+    if action == "help":
+        return (
+            "すごろく: /sugoroku スパゲッティ のようにテーマを指定して開始。"
+            " /sugoroku life で人生ゲーム風シナリオ。"
+            " /sugoroku roll で進み、マスの指示に従います。"
+            " じゃんけんはChatHandlerの隣の人役と対戦（/sugoroku janken グー）、"
+            "買い物は /sugoroku buy / pass。お金はゲーム内だけで使い、賭けはありません。",
+            state if _valid_sugoroku_state(state) else None,
+        )
+
+    if action in ("start", "start_life"):
+        life_mode = action == "start_life"
+        theme = "人生ゲーム" if life_mode else _normalize_theme(argument)
+        current = _new_sugoroku_state(theme, life_mode=life_mode)
+        note = (
+            "人生ゲーム風すごろくを開始！マス1で3000ドルを受け取りました。"
+            if life_mode
+            else f"テーマ「{theme}」のすごろくを開始！マス1で3000ドルを受け取りました。"
+        )
+        return _sugoroku_status(current, note), current
+
+    if action == "quit":
+        if _valid_sugoroku_state(state):
+            return "すごろくを終了しました。 /sugoroku で新しいゲームを始められます。", None
+        return "進行中のすごろくはありません。 /sugoroku で開始してください。", None
+
+    if not _valid_sugoroku_state(state):
+        return "進行中のすごろくはありません。 /sugoroku テーマ名 で開始してください。", None
+
+    current = deepcopy(state)
+    if action == "buy":
+        if current["pending"] != "shop":
+            return _sugoroku_status(current, "今は買い物できるマスではありません。"), current
+        current["pending"] = None
+        if current["money"] < SUGOROKU_ITEM_PRICE:
+            return _sugoroku_status(current, "お金が足りないため購入できません。"), current
+        current["money"] -= SUGOROKU_ITEM_PRICE
+        current["inventory"].append(current["item"])
+        return _sugoroku_status(current, f"「{current['item']}」を購入しました！"), current
+
+    if action == "pass":
+        if current["pending"] == "shop":
+            current["pending"] = None
+            return _sugoroku_status(current, "買い物を見送りました。"), current
+        return _sugoroku_status(current, "今は見送る選択肢のあるマスではありません。"), current
+
+    if action == "roll":
+        if current["pending"] is not None:
+            return _sugoroku_status(current, "先にこのマスのイベントを解決してください。"), current
+        roll = dice_roll if dice_roll is not None else random.randint(1, 6)
+        if not isinstance(roll, int) or not 1 <= roll <= 6:
+            raise ValueError("dice_roll must be between 1 and 6")
+        current["turns"] += 1
+        current["position"] = min(SUGOROKU_GOAL, current["position"] + roll)
+        return _enter_sugoroku_square(
+            current,
+            f"サイコロは{roll}！マス{current['position']}へ進みました。",
+        )
+
+    if action == "janken":
+        if current["pending"] != "janken":
+            return _sugoroku_status(current, "じゃんけんマスではありません。"), current
+        if argument not in {"グー", "チョキ", "パー"}:
+            return _sugoroku_status(current, "グー・チョキ・パーから選んでください。"), current
+        opponent = opponent_choice or random.choice(("グー", "チョキ", "パー"))
+        if opponent not in {"グー", "チョキ", "パー"}:
+            raise ValueError("opponent_choice must be グー, チョキ, or パー")
+
+        current["pending"] = None
+        current["turns"] += 1
+        if argument == opponent:
+            return _sugoroku_status(
+                current,
+                f"あなたは{argument}、隣の人は{opponent}。あいこ！位置はそのままです。",
+            ), current
+        if (argument, opponent) in _JANKEN_WINS:
+            current["position"] = min(SUGOROKU_GOAL, current["position"] + 3)
+            note = f"あなたは{argument}、隣の人は{opponent}。勝ち！3マス進みます。"
+        else:
+            current["position"] = max(1, current["position"] - 3)
+            note = f"あなたは{argument}、隣の人は{opponent}。負け！3マス戻ります。"
+        return _enter_sugoroku_square(current, note)
+
+    return _sugoroku_status(current, "操作を認識できません。/sugoroku help で遊び方を確認してください。"), current
 
 
 def detect_play_mode(message: str) -> Optional[PlayModeMatch]:

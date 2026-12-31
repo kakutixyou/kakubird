@@ -78,8 +78,10 @@ from .play_modes import (
     check_play_mode_response,
     detect_blackjack_command,
     detect_play_mode,
+    detect_sugoroku_command,
     play_mode_availability_error,
     play_blackjack,
+    play_sugoroku,
 )
 from .qr_helper import handle_text_url_to_qr, is_minigpt_request, is_qr_request
 from .result_builder import ResultBuilder
@@ -236,6 +238,12 @@ class ChatHandler(BaseHandler):
 
         if detect_blackjack_command(message) is not None:
             return SCORES_PATHS.SCORE_BLACKJACK_COMMAND
+
+        if detect_sugoroku_command(
+            message,
+            active_game=bool(current_signals and current_signals.get("sugoroku_state")),
+        ) is not None:
+            return SCORES_PATHS.SCORE_SUGOROKU_COMMAND
 
         if resolve_workplace_command(message):
             return SCORES_PATHS.SCORE_WORKPLACE_COMMAND
@@ -409,6 +417,30 @@ class ChatHandler(BaseHandler):
                 state,
                 current_signals,
                 extra={"game": "blackjack", "blackjack_state": blackjack_state},
+            )
+
+        sugoroku_command = detect_sugoroku_command(
+            msg,
+            active_game=bool(current_signals.get("sugoroku_state")),
+        )
+        if sugoroku_command is not None:
+            sugoroku_action, sugoroku_argument = sugoroku_command
+            reply, sugoroku_state = play_sugoroku(
+                sugoroku_action,
+                sugoroku_argument,
+                current_signals.get("sugoroku_state"),
+            )
+            if sugoroku_state is None:
+                current_signals.pop("sugoroku_state", None)
+            else:
+                current_signals["sugoroku_state"] = sugoroku_state
+            state.add_user_message(content=msg, intent="sugoroku", topic="ゲーム")
+            return self._finalize_text(
+                reply,
+                "sugoroku",
+                state,
+                current_signals,
+                extra={"game": "sugoroku", "sugoroku_state": sugoroku_state},
             )
 
         workplace_command = resolve_workplace_command(msg)

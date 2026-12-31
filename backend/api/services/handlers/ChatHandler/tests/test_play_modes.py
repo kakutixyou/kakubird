@@ -4,8 +4,10 @@ from api.services.handlers.ChatHandler.play_modes import (
     check_play_mode_response,
     detect_blackjack_command,
     detect_play_mode,
+    detect_sugoroku_command,
     play_mode_availability_error,
     play_blackjack,
+    play_sugoroku,
     score_blackjack_hand,
 )
 
@@ -179,4 +181,117 @@ def test_quit_clears_active_game():
     reply, next_game = play_blackjack("quit", game)
 
     assert next_game is None
+    assert "終了しました" in reply
+
+
+def test_sugoroku_detects_custom_theme_and_life_scenario_commands():
+    assert detect_sugoroku_command("/sugoroku スパゲティ") == ("start", "スパゲティ")
+    assert detect_sugoroku_command("/人生ゲーム") == ("start", "")
+    assert detect_sugoroku_command("/sugoroku life") == ("start_life", "")
+    assert detect_sugoroku_command("サイコロ", active_game=True) == ("roll", "")
+    assert detect_sugoroku_command("サイコロ") is None
+
+
+def test_custom_theme_is_preserved_and_reflected_in_board():
+    reply, game = play_sugoroku("start", "スパゲティ")
+
+    assert game is not None
+    assert game["theme"] == "スパゲッティ"
+    assert game["position"] == 1
+    assert game["money"] == 3000
+    assert "スパゲッティ" in reply
+    assert "冒険資金3000ドル" in reply
+    assert "スパゲッティのゴールパス" in game["board"][1]
+
+
+def test_life_game_follows_cash_purchase_and_beetle_goal_jump():
+    _, game = play_sugoroku("start_life")
+    assert game is not None
+    assert game["theme"] == "人生ゲーム"
+    assert game["board"][0] == "3000ドルをゲット！"
+    assert game["item"] == "コーカサスオオカブト"
+    assert game["money"] == 3000
+
+    shop_reply, game = play_sugoroku("roll", state=game, dice_roll=1)
+    assert game is not None and game["pending"] == "shop"
+    assert "コーカサスオオカブト" in shop_reply
+
+    _, game = play_sugoroku("buy", state=game)
+    assert game is not None
+    assert game["money"] == 0
+    assert "コーカサスオオカブト" in game["inventory"]
+
+    goal_reply, game = play_sugoroku("roll", state=game, dice_roll=1)
+    assert game is None
+    assert "ゴールへ飛びます" in goal_reply
+    assert "ゴール！" in goal_reply
+
+
+def test_sugoroku_purchase_can_be_declined_without_spending_money():
+    _, game = play_sugoroku("start", "スパゲッティ")
+    _, game = play_sugoroku("roll", state=game, dice_roll=1)
+    _, game = play_sugoroku("pass", state=game)
+
+    assert game is not None
+    assert game["pending"] is None
+    assert game["money"] == 3000
+    assert game["inventory"] == []
+
+
+def test_sugoroku_janken_win_advances_three_spaces():
+    _, game = play_sugoroku("start", "スパゲッティ")
+    _, game = play_sugoroku("roll", state=game, dice_roll=4)
+    assert game is not None and game["pending"] == "janken"
+
+    reply, game = play_sugoroku(
+        "janken",
+        "グー",
+        game,
+        opponent_choice="チョキ",
+    )
+    assert game is not None
+    assert game["position"] == 8
+    assert game["money"] == 4000
+    assert "勝ち！3マス進みます" in reply
+
+
+def test_sugoroku_janken_loss_returns_three_spaces_and_clamps_at_start():
+    _, game = play_sugoroku("start", "スパゲッティ")
+    _, game = play_sugoroku("roll", state=game, dice_roll=3)
+    reply, game = play_sugoroku(
+        "janken",
+        "グー",
+        game,
+        opponent_choice="パー",
+    )
+
+    assert game is not None
+    assert game["position"] == 1
+    assert "負け！3マス戻ります" in reply
+
+
+def test_sugoroku_boost_advances_ten_and_can_finish():
+    _, game = play_sugoroku("start", "スパゲッティ")
+    _, game = play_sugoroku("roll", state=game, dice_roll=5)
+    assert game is not None and game["position"] == 6
+
+    reply, game = play_sugoroku("roll", state=game, dice_roll=1)
+    assert game is not None
+    assert game["position"] == 17
+    assert "10マス進みます" in reply
+
+    reply, game = play_sugoroku("roll", state=game, dice_roll=3)
+    assert game is None
+    assert "ゴール！" in reply
+
+
+def test_sugoroku_requires_pending_event_before_janken_and_clears_on_quit():
+    _, game = play_sugoroku("start", "スパゲッティ")
+    _, game = play_sugoroku("roll", state=game, dice_roll=1)
+    reply, game = play_sugoroku("janken", "グー", game, opponent_choice="チョキ")
+    assert game is not None
+    assert "じゃんけんマスではありません" in reply
+
+    reply, game = play_sugoroku("quit", state=game)
+    assert game is None
     assert "終了しました" in reply
