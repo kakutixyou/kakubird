@@ -35,12 +35,16 @@ def format_gag_output(
     user_message: str,
     rules: Dict[str, Any],
 ) -> str:
+    discussion = str(advice_data.get("discussion") or "").strip()
+
     if rules.get("list_mode") and int(rules.get("count", 1)) > 1:
         items = gag_text if isinstance(gag_text, list) else [str(gag_text)]
         numbered = [f"{idx}. {item.strip()}" for idx, item in enumerate(items, 1) if item and str(item).strip()]
         summary = "\n".join(numbered)
         if should_show_score(user_message, rules):
             summary += f"\n\n📊 【採点】 {evaluation.score}点"
+        if discussion:
+            summary += f"\n\n🧠 【ネタの読み解き】\n{discussion}"
         return summary
 
     blocks = [str(gag_text)]
@@ -52,4 +56,6 @@ def format_gag_output(
         )
     if should_request_advice(user_message, rules) and advice_data.get("comment"):
         blocks.append(f"💡 【裏方Geminiのアドバイス】\n{advice_data['comment']}")
+    if discussion:
+        blocks.append(f"🧠 【ネタの読み解き】\n{discussion}")
     return "\n\n".join(blocks)

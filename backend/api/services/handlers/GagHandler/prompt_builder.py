@@ -10,6 +10,7 @@ prompt_builder.py
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional
 
 from .GagRuleEngine import GagEvaluation, GagRuleProfile
@@ -20,6 +21,58 @@ STYLE_EXAMPLES: Dict[str, str] = {
     "manzai": "A「branchが長いね」B「そうだね、reviewも長いよ」A「じゃあ今日はmergeして、気持ちを短くしよう」",
     "general": "雨の会議で財布を見たら、コーヒーとPRが同時に落ち着いて、気分だけmergeしたかった。",
 }
+
+
+def is_gag_discussion_request(user_message: str) -> bool:
+    """ネタ生成に加えて、言葉の仕組みまで掘り下げたい依頼か判定する。"""
+    return any(
+        phrase in (user_message or "").lower()
+        for phrase in (
+            "話について語",
+            "について語",
+            "について話",
+            "理解を深め",
+            "言葉の仕組み",
+            "解説して",
+            "分析して",
+            "議論",
+        )
+    )
+
+
+def apply_gag_discussion_rules(
+    user_message: str, rules: Dict[str, Any]
+) -> Dict[str, Any]:
+    """議論モードを有効にし、Copilotの表記ゆれを正規化する。"""
+    updated_rules = dict(rules)
+    if not is_gag_discussion_request(user_message):
+        return updated_rules
+
+    updated_rules["discussion_mode"] = True
+    if re.search(
+        r"(?<![A-Za-z])(?:github\s*)?cop(?:il|li)ot(?![A-Za-z])",
+        user_message,
+        re.IGNORECASE,
+    ):
+        updated_rules["target_words"] = ["GitHub Copilot"]
+        updated_rules["topic"] = "github_copilot"
+    return updated_rules
+
+
+def build_gag_discussion_prompt(user_message: str, gag_text: str) -> str:
+    """生成したネタの観察可能な言葉の仕掛けを解説し、対話につなげる。"""
+    return f"""
+あなたは言葉遊びを一緒に読み解く対話相手です。
+次のネタ本文を分析し、内部の思考過程ではなく、読者が確認できる言葉の仕掛けだけを説明してください。
+短く、次の3行だけを日本語で出力してください。
+言葉の仕掛け: 音の類似や意味の二重性など、本文に実際にある仕掛けを説明する。見つからない場合は推測しない。
+GitHub Copilotとのつながり: ネタ本文またはユーザーの話題に沿って説明する。関係が薄い場合は無理に結び付けない。
+次の問い: ユーザーが自分の考えを話しやすい、具体的な質問を1つする。
+
+【ユーザーの話題】: {user_message}
+【ネタ本文】: {gag_text}
+""".strip()
+
 
 def build_gag_prompt(
     user_message: str,
